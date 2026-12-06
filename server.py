@@ -20,7 +20,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP_NAME = "SlipVault"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 FROZEN = getattr(sys, "frozen", False)  # running as a PyInstaller-built SlipVault.exe
 HERE = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(HERE, "web")
