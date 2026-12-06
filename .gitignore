@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.slp
+*.mp4
+*.webm
+*.avi
+*.wav
+*.iso
+*.ciso
+.env
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

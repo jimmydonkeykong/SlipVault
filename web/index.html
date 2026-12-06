@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SlipVault — Slippi Replay Manager</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<script>window.TOKEN = '__TOKEN__';</script>
+</head>
+<body>
+<div id="app">
+  <aside id="nav">
+    <div class="brand"><img src="icon.svg" alt=""><div><b>SlipVault</b><small>Slippi replay manager</small></div></div>
+    <button data-view="library" class="active"><span class="ico">▤</span>Library</button>
+    <button data-view="sets"><span class="ico">⚔</span>Sets</button>
+    <button data-view="highlights"><span class="ico">✦</span>Highlights</button>
+    <button data-view="stats"><span class="ico">◔</span>Stats</button>
+    <button data-view="viewer"><span class="ico">▶</span>Viewer</button>
+    <button data-view="exports"><span class="ico">⤓</span>Exports <em id="jobBadge" class="badge hidden">0</em></button>
+    <button data-view="startgg"><span class="ico">⛋</span>start.gg</button>
+    <div class="spacer"></div>
+    <button data-view="settings"><span class="ico">⚙</span>Settings</button>
+    <div id="indexStatus" class="index-status"></div>
+  </aside>
+
+  <main>
+    <div id="filterBar" class="filter-bar">
+      <input id="fSearch" type="search" placeholder="Search opponent, code, event, tag…">
+      <select id="fMyChar" title="Your character"></select>
+      <select id="fOppChar" title="Opponent character"></select>
+      <select id="fStage" title="Stage"></select>
+      <select id="fResult" title="Result"><option value="">Any result</option><option value="W">Wins</option><option value="L">Losses</option></select>
+      <select id="fMode" title="Mode"></select>
+      <select id="fEvent" title="Tournament / bracket"></select>
+      <select id="fDate" title="Date range">
+        <option value="">All time</option><option value="1">Today</option><option value="7">Last 7 days</option>
+        <option value="30">Last 30 days</option><option value="90">Last 90 days</option><option value="365">Last year</option><option value="custom">Custom…</option>
+      </select>
+      <span id="customDates" class="hidden"><input id="fFrom" type="date"> – <input id="fTo" type="date"></span>
+      <label class="chk"><input id="fFav" type="checkbox"> ★ only</label>
+      <button id="fClear" class="ghost">Clear</button>
+      <span id="fCount" class="muted"></span>
+    </div>
+
+    <section id="view-library" class="view active">
+      <div class="lib-wrap">
+        <div class="table-wrap">
+          <div class="thead" id="libHead"></div>
+          <div class="tbody" id="libBody"><div id="libSpacer"></div><div id="libRows"></div></div>
+          <div id="selBar" class="sel-bar hidden"></div>
+        </div>
+        <aside id="detail" class="detail empty"><div class="muted center">Select a replay to see details.</div></aside>
+      </div>
+    </section>
+
+    <section id="view-sets" class="view"><div id="setsList" class="scroll pad"></div></section>
+    <section id="view-highlights" class="view"><div class="scroll pad"><div class="toolbar">
+      <div class="seg" id="hlWho"><button data-v="me" class="on">My punishes</button><button data-v="opp">Punishes on me</button></div>
+      <div class="seg" id="hlKind"><button data-v="all" class="on">All</button><button data-v="kill">Kills only</button><button data-v="ztd">0-to-deaths</button></div>
+      <span class="muted" id="hlCount"></span></div><div id="hlList" class="hl-grid"></div></div></section>
+    <section id="view-stats" class="view"><div id="statsRoot" class="scroll pad"></div></section>
+    <section id="view-viewer" class="view"><div id="viewerRoot"></div></section>
+    <section id="view-exports" class="view"><div id="exportsRoot" class="scroll pad"></div></section>
+    <section id="view-startgg" class="view"><div id="sggRoot" class="scroll pad"></div></section>
+    <section id="view-settings" class="view"><div id="settingsRoot" class="scroll pad"></div></section>
+  </main>
+</div>
+<div id="modal" class="modal hidden"><div class="modal-box" id="modalBox"></div></div>
+<div id="toasts"></div>
+
+<script src="js/melee.js"></script>
+<script src="js/slp.js"></script>
+<script src="js/app.js"></script>
+<script src="js/library.js"></script>
+<script src="js/stats.js"></script>
+<script src="js/viewer.js"></script>
+<script src="js/export.js"></script>
+<script src="js/startgg.js"></script>
+<script src="js/settings.js"></script>
+<script>App.boot();</script>
+</body>
+</html>
