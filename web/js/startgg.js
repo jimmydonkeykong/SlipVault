@@ -12,7 +12,7 @@ const StartGG = (() => {
   const Q_ME = `query { currentUser { id slug player { id gamerTag prefix } } }`;
   const Q_SETS = `query Sets($pid: ID!, $page: Int!) { player(id: $pid) { sets(page: $page, perPage: 20) {
     pageInfo { totalPages total }
-    nodes { id fullRoundText displayScore startedAt completedAt winnerId
+    nodes { id fullRoundText displayScore startedAt completedAt winnerId vodUrl
       event { id name slug videogame { id } tournament { name slug startAt city isOnline } }
       slots { entrant { id name participants { player { id gamerTag } } } } } } } }`;
 
@@ -42,17 +42,81 @@ const StartGG = (() => {
             event: n.event.name, tournament: n.event.tournament ? n.event.tournament.name : '', slug: n.event.tournament ? n.event.tournament.slug : '',
             online: n.event.tournament ? n.event.tournament.isOnline : false,
             tStart: (n.event.tournament && n.event.tournament.startAt) || null,
+            vod: n.vodUrl || '', ls: lsId(n.vodUrl), meEntrant: String(mine.entrant.id), oppEntrant: String(other.entrant.id),
           });
         }
         if (tooOld || page >= s.pageInfo.totalPages) break;
       }
-      state.userdata.startgg = { lastSync: Date.now(), gamerTag: me.player.gamerTag, slug: me.slug, sets };
+      const prev = state.userdata.startgg || {};
+      state.userdata.startgg = { lastSync: Date.now(), gamerTag: me.player.gamerTag, slug: me.slug, sets, replays: prev.replays || {} };
       App.saveUserdata();
       matches = autoMatch(sets);
       App.toast(`Downloaded ${sets.length} Melee sets from start.gg`);
     } catch (e) {
       App.toast('start.gg: ' + esc(e.message), true);
     } finally { busy = false; render(); }
+  }
+
+  // ---------- Lucky Stats: sets reported from a console USB drive link their replays from start.gg's VOD field
+  function lsId(url) { const m = /luckystats\.gg\/set\/(\d+)/i.exec(url || ''); return m ? m[1] : ''; }
+  let pending = null; // { set, timer, t0, downloading }
+  const imported = (s) => {
+    const r = ((state.userdata.startgg || {}).replays || {})[s.id];
+    return r ? r.filter((p) => state.index.has(p)) : [];
+  };
+
+  async function getReplays(s) {
+    if (pending) stopWaiting();
+    const folder = [s.tournament || s.event || 'start.gg', `${s.round || 'Set'} vs ${s.opp}`.slice(0, 90)].join('/');
+    try { await App.api('/api/ls/start', { body: { sgg: s.id, ls: s.ls, folder } }); }
+    catch (e) { App.toast(esc(e.message), true); return; }
+    pending = { set: s, t0: Date.now(), downloading: false };
+    pending.timer = setInterval(poll, 1500);
+    render();
+  }
+  function stopWaiting(cancel) {
+    if (!pending) return;
+    clearInterval(pending.timer);
+    if (cancel) App.api('/api/ls/cancel', { body: { sgg: pending.set.id } }).catch(() => {});
+    pending = null;
+  }
+  async function poll() {
+    if (!pending) return;
+    const s = pending.set;
+    if (Date.now() - pending.t0 > 15 * 60000) { stopWaiting(true); App.toast('Stopped waiting for the Lucky Stats download.', true); render(); return; }
+    let r;
+    try { r = (await App.api('/api/ls/poll'))[s.id]; } catch (e) { return; }
+    if (!r || !pending || pending.set !== s) return;
+    if (r.status === 'waiting') { if (r.downloading !== pending.downloading) { pending.downloading = r.downloading; render(); } return; }
+    stopWaiting();
+    if (r.status === 'error') { App.toast('Lucky Stats import: ' + esc(r.error), true); render(); return; }
+    render('Indexing the downloaded replays…');
+    await finishImport(s, r);
+  }
+  async function finishImport(s, r) {
+    // index the new files (retry if an index pass was already running)
+    for (let i = 0; i < 20 && !r.paths.every((p) => state.index.has(p)); i++) {
+      await App.syncIndex();
+      if (!r.paths.every((p) => state.index.has(p))) await new Promise((res) => setTimeout(res, 1500));
+    }
+    // which port were you? Lucky Stats lists each entrant's replay ports
+    let meIdx = null;
+    const pl = r.meta && r.meta.players || [];
+    const mine = pl.find((p) => String(p.entrantId) === s.meEntrant) ||
+      pl.find((p) => norm(p.name) === norm((state.userdata.startgg || {}).gamerTag));
+    if (mine && mine.replayPorts && mine.replayPorts.length) meIdx = mine.replayPorts[0] - 1;
+    const paths = r.paths.filter((p) => state.index.has(p)).sort((a, b) => state.index.get(a).start - state.index.get(b).start);
+    for (const p of paths) {
+      let idx = meIdx;
+      const e = state.index.get(p);
+      if (idx != null && e.players && !e.players.some((x) => x.idx === idx)) idx = null;
+      App.setUd(p, { event: s.tournament || s.event, round: s.round, oppTag: s.opp, sgg: s.id, meIdx: idx });
+    }
+    const sg = state.userdata.startgg; sg.replays = sg.replays || {}; sg.replays[s.id] = paths;
+    if (matches) delete matches[s.id];
+    App.saveUserdata(); App.rebuildRows(); App.refreshFilterOptions();
+    App.toast(`Added ${paths.length} game${paths.length === 1 ? '' : 's'} vs ${esc(s.opp)} (${esc(s.round)})`);
+    render();
   }
 
   function norm(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, ''); }
@@ -65,10 +129,13 @@ const StartGG = (() => {
 
   function autoMatch(sets) {
     const local = Library.buildSets(state.rows).filter((s) => s.isMe);
-    const used = new Set();
+    // replays imported from Lucky Stats are already paired with their set
+    const imp = new Set(Object.values((state.userdata.startgg || {}).replays || {}).flat());
+    const used = new Set(local.filter((ls) => ls.games.some((g) => imp.has(g.e.path))).map((ls) => ls.id));
     const out = {};
     for (const s of sets.slice().sort((a, b) => (a.completedAt || 0) - (b.completedAt || 0))) {
       if (!s.completedAt && !s.startedAt) continue;
+      if (imported(s).length) continue;
       const lo = (s.startedAt || (s.completedAt - 3600)) * 1000 - 15 * 60000;
       const hi = (s.completedAt || (s.startedAt + 3600)) * 1000 + 15 * 60000;
       let best = null, bestScore = 0;
@@ -127,6 +194,18 @@ const StartGG = (() => {
       h += `<div class="card" style="margin-bottom:14px"><div class="row"><b>${nMatched}</b> of ${sg.sets.length} sets matched to replays on this computer.
         <span class="muted">Matching uses the set's start/finish time and the opponent's name. Check the matches, then apply.</span>
         <span style="flex:1"></span><button class="primary" id="sgApply" ${nMatched ? '' : 'disabled'}>Apply tournament info to ${nMatched} sets</button></div></div>`;
+      const nLs = sg.sets.filter((s) => s.ls).length, nLsGot = sg.sets.filter((s) => s.ls && imported(s).length).length;
+      if (sg.sets.some((s) => s.vod === undefined)) {
+        h += `<div class="card" style="margin-bottom:14px">Click <b>Sync my sets</b> again to find sets whose replays are on Lucky Stats (sets reported from a console USB drive).</div>`;
+      } else if (nLs) {
+        h += `<div class="card" style="margin-bottom:14px;line-height:1.6"><b>${nLs}</b> of your sets have replays on Lucky Stats${nLsGot ? ` (${nLsGot} downloaded)` : ''}.
+          <span class="muted">Click <b>⤓ Get replays</b> on a set: SlipVault opens it on Lucky Stats in your browser, you click <b>Download</b> there (sign in first if you aren't), and SlipVault imports the games from your Downloads folder and pairs them with the set.</span></div>`;
+      }
+      if (pending) {
+        h += `<div class="card ls-wait" style="margin-bottom:14px"><div class="row"><span class="spin"></span><span><b>${pending.downloading ? 'Downloading…' : 'Waiting for your download'}</b> · ${esc(pending.set.round)} vs ${esc(pending.set.opp)}<br>
+          <span class="muted">Lucky Stats is open in your browser. Click <b>Download</b> there; SlipVault picks the file up from your Downloads folder.</span></span>
+          <span style="flex:1"></span><button class="btn sm" id="sgReopen">Open page again</button><button class="ghost sm" id="sgCancel">Cancel</button></div></div>`;
+      }
       const byT = new Map();
       for (const s of sg.sets) { const k = s.tournament + '||' + s.event; if (!byT.has(k)) byT.set(k, []); byT.get(k).push(s); }
       for (const [k, ss] of byT) {
@@ -134,14 +213,28 @@ const StartGG = (() => {
         const w = ss.filter((s) => s.won).length;
         h += `<div class="card" style="margin-bottom:12px"><div class="row" style="margin-bottom:8px"><h3 style="margin:0">${esc(t)}</h3><span class="tag ev">${esc(ev)}</span><span class="muted">${w}–${ss.length - w} in sets</span>
           ${ss[0].slug ? `<a href="https://start.gg/${esc(ss[0].slug)}" target="_blank" style="margin-left:auto;font-size:12.5px">open on start.gg ↗</a>` : ''}</div>
-          <table class="mtable"><tr><th>Round</th><th>Opponent</th><th>Result</th><th>When</th><th style="width:38%">Replays on this PC</th></tr>`;
+          <table class="mtable"><tr><th>Round</th><th>Opponent</th><th>Result</th><th>When</th><th style="width:30%">Replays on this PC</th><th>Watch</th></tr>`;
         for (const s of ss) {
           const t0 = (s.startedAt || s.completedAt || s.tStart) * 1000;
-          const near = local.filter((ls) => Math.abs(ls.start - t0) < 6 * 3600 * 1000).slice(0, 25);
+          const near = local.filter((ls) => Math.abs(ls.start - t0) < 6 * 3600 * 1000 && !ls.games.some((g) => g.u.sgg && g.u.sgg !== s.id)).slice(0, 25);
           const cur = matches[s.id];
+          const imp = imported(s);
+          const games = imp.length ? imp : cur && localById.get(cur) ? localById.get(cur).games.map((g) => g.e.path) : [];
+          const lsLink = s.ls ? `<a href="https://luckystats.gg/set/${esc(s.ls)}" target="_blank" class="faint" style="font-size:12px" title="Open on Lucky Stats">Lucky Stats ↗</a>` : '';
+          let watch;
+          if (games.length) {
+            watch = `<span class="sg-watch">${games.map((p, k) => `<button class="btn sm" data-watch="${esc(p)}" title="Watch game ${k + 1}">▶ ${k + 1}</button>`).join('')}<button class="btn sm" data-dolphin="${esc(s.id)}" title="Play the whole set in Slippi Dolphin">🎮</button></span>`;
+          } else if (pending && pending.set.id === s.id) {
+            watch = `<span class="muted"><span class="spin"></span> ${pending.downloading ? 'Downloading…' : 'Waiting…'}</span>`;
+          } else if (s.ls) {
+            watch = `<button class="btn sm" data-get="${esc(s.id)}" title="Open this set on Lucky Stats, then import what you download">⤓ Get replays</button> ${lsLink}`;
+          } else watch = '<span class="faint">–</span>';
+          const pick = imp.length
+            ? `<span class="muted">${imp.length} game${imp.length === 1 ? '' : 's'} from</span> ${lsLink.replace('class="faint"', 'class=""')}`
+            : `<select class="inp" data-sg="${esc(s.id)}" style="width:100%"><option value="">— no replays —</option>${near.map((ls) => `<option value="${esc(ls.id)}" ${ls.id === cur ? 'selected' : ''}>${App.fmtTime(ls.start)} · vs ${esc(ls.oppLabel)} · ${ls.w}-${ls.l} · ${ls.games.length}g</option>`).join('')}${cur && !near.some((x) => x.id === cur) && localById.get(cur) ? `<option value="${esc(cur)}" selected>${esc(localById.get(cur).oppLabel)}</option>` : ''}</select>`;
           h += `<tr><td>${esc(s.round)}</td><td><b>${esc(s.opp)}</b></td><td><span class="res ${s.won ? 'W' : 'L'}">${s.won ? 'W' : 'L'}</span> <span class="faint" style="font-size:12px">${esc(s.score)}</span></td>
             <td class="muted">${t0 ? App.fmtDateTime(t0) : '–'}</td>
-            <td><select class="inp" data-sg="${esc(s.id)}" style="width:100%"><option value="">— no replays —</option>${near.map((ls) => `<option value="${esc(ls.id)}" ${ls.id === cur ? 'selected' : ''}>${App.fmtTime(ls.start)} · vs ${esc(ls.oppLabel)} · ${ls.w}-${ls.l} · ${ls.games.length}g</option>`).join('')}${cur && !near.some((x) => x.id === cur) && localById.get(cur) ? `<option value="${esc(cur)}" selected>${esc(localById.get(cur).oppLabel)}</option>` : ''}</select></td></tr>`;
+            <td>${pick}</td><td style="white-space:nowrap">${watch}</td></tr>`;
         }
         h += '</table></div>';
       }
@@ -150,7 +243,18 @@ const StartGG = (() => {
     root.innerHTML = h;
     $('#sgSync').onclick = sync;
     const ap = $('#sgApply'); if (ap) ap.onclick = apply;
-    $$('[data-sg]', root).forEach((sel) => sel.onchange = () => { if (sel.value) matches[sel.dataset.sg] = sel.value; else delete matches[sel.dataset.sg]; });
+    $$('[data-sg]', root).forEach((sel) => sel.onchange = () => { if (sel.value) matches[sel.dataset.sg] = sel.value; else delete matches[sel.dataset.sg]; render(); });
+    const setById = (id) => ((state.userdata.startgg || {}).sets || []).find((x) => String(x.id) === String(id));
+    $$('[data-get]', root).forEach((b) => b.onclick = () => { const s = setById(b.dataset.get); if (s) getReplays(s); });
+    $$('[data-watch]', root).forEach((b) => b.onclick = () => Viewer.open(b.dataset.watch));
+    $$('[data-dolphin]', root).forEach((b) => b.onclick = async () => {
+      const s = setById(b.dataset.dolphin); if (!s) return;
+      const imp = imported(s), loc = matches[s.id] && Library.buildSets(state.rows).find((x) => x.id === matches[s.id]);
+      const paths = imp.length ? imp : loc ? loc.games.map((g) => g.e.path) : [];
+      try { await App.api('/api/play', { body: { paths } }); App.toast('Opening in Slippi Dolphin…'); } catch (e) { App.toast(esc(e.message), true); }
+    });
+    const ro = $('#sgReopen'); if (ro) ro.onclick = () => getReplays(pending.set);
+    const cc = $('#sgCancel'); if (cc) cc.onclick = () => { stopWaiting(true); render(); };
     $('#sgForget').onclick = async (e) => { e.preventDefault(); await App.api('/api/config', { body: { startggToken: '' } }); await App.refreshState(); render(); };
   }
 

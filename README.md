@@ -42,6 +42,7 @@ The exe is a PyInstaller bundle. It unpacks itself to a temp folder on each laun
 - **Updates**: SlipVault checks GitHub Releases for new versions (at most every 6 hours; turn it off in Settings). "Install and restart" downloads the new exe, swaps it in and relaunches.
 - **Open in Dolphin**: watch any game, set or moment in Slippi Dolphin.
 - **start.gg**: paste an API token and SlipVault pulls your Melee sets, matches them to local replays by time and opponent, and tags them with the tournament, round and opponent name.
+  - *Console sets from Lucky Stats*: sets reported from a console USB drive have their replays on [Lucky Stats](https://luckystats.gg), which start.gg links from the set. Click **⤓ Get replays** on such a set: SlipVault opens it on Lucky Stats in your browser, you click Download there (Lucky Stats needs you signed in), and SlipVault picks the file up from your Downloads folder, copies the games into `<replay folder>\Tournament sets\<tournament>\<round vs opponent>`, works out which port was you, and pairs them with the set so you can watch them (▶ per game, or the whole set in Dolphin).
 
 ## Character stock icons
 

@@ -244,6 +244,144 @@ def scan_files():
     return out
 
 
+# ---------------------------------------------------------------- tournament replays (Lucky Stats)
+# Sets reported from a console USB drive are hosted on Lucky Stats, which start.gg links to from the
+# set's VOD link. Lucky Stats only serves the files to signed-in users, so SlipVault opens the set's
+# page in the user's browser and picks up whatever they download from there.
+LS_TEST_DIR = os.environ.get("SLIPVAULT_TEST_DOWNLOADS", "")  # dev testing: watch this folder, don't open a browser
+
+
+def downloads_dir():
+    if LS_TEST_DIR:
+        return LS_TEST_DIR
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class GUID(ctypes.Structure):
+                _fields_ = [("a", wintypes.DWORD), ("b", wintypes.WORD), ("c", wintypes.WORD), ("d", ctypes.c_ubyte * 8)]
+            fid = GUID(0x374DE290, 0x123F, 0x4565, (ctypes.c_ubyte * 8)(0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B))
+            p = ctypes.c_wchar_p()
+            if ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(fid), 0, None, ctypes.byref(p)) == 0:
+                v = p.value
+                ctypes.windll.ole32.CoTaskMemFree(p)
+                if v:
+                    return v
+        except Exception:
+            pass
+    return os.path.join(os.path.expanduser("~"), "Downloads")
+
+
+def tournament_dir():
+    dirs = [d for d in get_config().get("replayDirs", []) if d]
+    if not dirs:
+        raise RuntimeError("Set a replay folder in Settings first: tournament replays are saved inside it.")
+    return os.path.join(dirs[0], "Tournament sets")
+
+
+LS_PENDING = {}  # start.gg set id -> {"ls", "since", "folder", "seen": {path: size}, "result"}
+_PARTIAL = (".crdownload", ".part", ".tmp", ".download", ".partial")
+
+
+def ls_metadata(ls_id):
+    req = urllib.request.Request(f"https://luckystats.gg/api/replays/set/{int(ls_id)}/metadata", headers={"User-Agent": "SlipVault/" + APP_VERSION})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read())
+
+
+def ls_start(sgg, ls_id, folder):
+    folder = os.path.join(*[safe_name(x) for x in str(folder or sgg).replace("\\", "/").split("/") if x.strip()][:3] or [str(sgg)])
+    tournament_dir()  # fail early if there's nowhere to put the files
+    LS_PENDING.clear()  # one set at a time, so a download can't land on the wrong set
+    LS_PENDING[str(sgg)] = {"ls": str(int(ls_id)), "since": time.time() - 2, "folder": folder, "seen": {}, "result": None}
+    url = f"https://luckystats.gg/set/{int(ls_id)}"
+    if LS_TEST_DIR:
+        return
+    if os.name == "nt":
+        os.startfile(url)
+    else:
+        import webbrowser
+        webbrowser.open(url)
+
+
+def _import_files(files, dest):
+    """Copy .slp files (and .slp files inside .zip archives) into dest. The downloads are left in place."""
+    os.makedirs(dest, exist_ok=True)
+    out = []
+    for f in sorted(files):
+        if f.lower().endswith(".zip"):
+            with zipfile.ZipFile(f) as z:
+                for info in sorted(z.infolist(), key=lambda i: i.filename):
+                    name = os.path.basename(info.filename)
+                    if info.is_dir() or not name.lower().endswith(".slp"):
+                        continue
+                    target = unique_path(os.path.join(dest, safe_name(os.path.splitext(name)[0]) + ".slp"))
+                    with z.open(info) as src, open(target, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    out.append(target)
+        else:
+            target = unique_path(os.path.join(dest, safe_name(os.path.splitext(os.path.basename(f))[0]) + ".slp"))
+            shutil.copy2(f, target)
+            out.append(target)
+    return out
+
+
+def ls_poll():
+    """Check the Downloads folder for the pending set's files. A file counts once its size stops changing."""
+    dl = downloads_dir()
+    out = {}
+    for sgg, p in list(LS_PENDING.items()):
+        if p["result"]:
+            out[sgg] = p["result"]
+            continue
+        ready, waiting = [], False
+        try:
+            names = os.listdir(dl)
+        except OSError:
+            names = []
+        for n in names:
+            full = os.path.join(dl, n)
+            low = n.lower()
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue
+            if st.st_mtime < p["since"] or not os.path.isfile(full):
+                continue
+            if low.endswith(_PARTIAL):
+                waiting = True
+                continue
+            if not (low.endswith(".slp") or low.endswith(".zip")):
+                continue
+            if p["seen"].get(full) != st.st_size:
+                p["seen"][full] = st.st_size
+                p["changed"] = time.time()
+                waiting = True
+                continue
+            ready.append(full)
+        # games may arrive as separate files: wait until nothing new has appeared for a few seconds
+        if ready and not waiting and time.time() - p.get("changed", 0) < 4:
+            waiting = True
+        if ready and not waiting:
+            try:
+                paths = _import_files(ready, os.path.join(tournament_dir(), p["folder"]))
+                if not paths:
+                    raise RuntimeError("The download had no .slp replays in it.")
+                meta = None
+                try:
+                    meta = ls_metadata(p["ls"])
+                except Exception:
+                    pass
+                p["result"] = {"status": "done", "paths": paths, "meta": meta, "files": [os.path.basename(f) for f in ready]}
+            except Exception as e:
+                p["result"] = {"status": "error", "error": str(e)}
+            out[sgg] = p["result"]
+        else:
+            out[sgg] = {"status": "waiting", "downloading": waiting}
+    return out
+
+
 # ---------------------------------------------------------------- dolphin
 def write_comm(data):
     p = os.path.join(DATA, "comm", f"{uuid.uuid4().hex}.json")
@@ -917,6 +1055,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, data, "application/octet-stream", {"Cache-Control": "private, max-age=3600"})
             if path == "/api/update/status":
                 return self.send(200, {k: v for k, v in update_state.items() if k != "latest"})
+            if path == "/api/ls/poll":
+                return self.send(200, ls_poll())
             return self.send(404, {"error": "unknown"})
         except Exception as e:
             return self.send(500, {"error": str(e)})
@@ -1026,6 +1166,13 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send(200, r.read())
                 except urllib.error.HTTPError as e:
                     return self.send(e.code, {"error": f"start.gg HTTP {e.code}: {e.read()[:300].decode(errors='replace')}"})
+            if path == "/api/ls/start":
+                d = self.jbody()
+                ls_start(d.get("sgg"), d.get("ls"), d.get("folder"))
+                return self.send(200, {"ok": True, "downloads": downloads_dir()})
+            if path == "/api/ls/cancel":
+                LS_PENDING.pop(str(self.jbody().get("sgg")), None)
+                return self.send(200, {"ok": True})
             if path == "/api/update/download":
                 if update_state["status"] != "downloading":
                     threading.Thread(target=download_update, daemon=True).start()

@@ -122,6 +122,8 @@ const App = (() => {
     const { codes, names, auto } = state.me;
     const ps = e.players || [];
     let me = -1;
+    const fixed = ud(e.path).meIdx; // set when the game was imported for one of your start.gg sets
+    if (fixed != null) { me = ps.findIndex((p) => p.idx === fixed); if (me >= 0) return me; }
     if (codes.length) me = ps.findIndex((p) => p.code && codes.includes(p.code.toUpperCase()));
     if (me < 0 && names.length) me = ps.findIndex((p) => (p.name && names.includes(p.name.toLowerCase())) || (p.tag && names.includes(p.tag.toLowerCase())));
     if (me < 0 && !codes.length && auto) me = ps.findIndex((p) => p.code === auto.code);
