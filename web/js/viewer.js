@@ -24,12 +24,12 @@ const Viewer = (() => {
   class Renderer {
     constructor(canvas, game, an, opts) {
       this.c = canvas; this.ctx = canvas.getContext('2d');
-      this.g = game; this.an = an; this.opts = Object.assign({ inputs: false, labels: false, follow: true, names: true, watermark: false }, opts || {});
+      this.g = game; this.an = an; this.opts = Object.assign({ inputs: false, labels: false, follow: true, names: true, watermark: false, hitfx: true, meters: true, traj: false }, opts || {});
       this.stage = Melee.STAGES[game.settings.stageId] || {};
       this.cam = null;
       this.players = game.settings.players;
       this.timer = game.settings.timerSeconds || 480;
-      for (const pl of this.players) App.stockImg(pl.charId, pl.costume); // start loading icons
+      for (const pl of this.players) { App.stockImg(pl.charId, pl.costume); App.stockImg(pl.charId, 0); } // start loading icons (default costume is the color reference)
       if (!this.stage.edge) this.buildGroundCloud();
     }
     buildGroundCloud() {
@@ -109,12 +109,14 @@ const Viewer = (() => {
         for (const r of [d * 3, d * 5]) { ctx.beginPath(); ctx.arc(X(x), Y(y), r * u, 0, Math.PI * 2); ctx.stroke(); }
         ctx.restore();
       }
+      if (this.opts.traj) this.drawTrajectories(i, X, Y, sc, u);
       // fighters
       for (const pl of this.players) {
         const pp = this.g.players[pl.index];
         if (pp.follower) this.drawFighter(pp.follower, pl, i, X, Y, sc, u, true);
         this.drawFighter(pp.leader, pl, i, X, Y, sc, u, false);
       }
+      if (this.opts.hitfx) this.drawHitFx(i, X, Y, sc, u);
       this.drawOffscreen(i, X, Y, W, H, u);
       this.drawHud(i, W, H, u);
       if (this.opts.inputs) this.drawInputs(i, W, H, u);
@@ -160,81 +162,199 @@ const Viewer = (() => {
         ctx.fillStyle = 'rgba(80,110,160,.25)'; ctx.fillRect(X(x0), Y(y), (x1 - x0) * sc, 3 * sc);
       }
     }
+    // ---- hit/hitstun/hitlag helpers
+    static st(pf, i) {
+      const fl = pf.flags[i];
+      return {
+        hitlag: (fl & 0x20) !== 0 || pf.hitlag[i] > 0, defender: (fl & 0x10) !== 0,
+        hitstun: ((fl >>> 16) & 0x02) !== 0, inv: pf.hurtbox[i] === 1, intang: pf.hurtbox[i] === 2,
+        fastfall: (fl & 0x08) !== 0, powershield: ((fl >>> 16) & 0x20) !== 0,
+      };
+    }
+    /** first frame of the current run of frames where test(j) holds (scans back at most `max`) */
+    runStart(pf, i, test, max) { let j = i; while (j > 0 && i - j < (max || 240) && pf.present[j - 1] && test(j - 1)) j--; return j; }
+    buildHits() {
+      this.hits = [];
+      for (const pl of this.players) {
+        const pf = this.g.players[pl.index].leader;
+        for (let i = 1; i < this.g.frameCount; i++) {
+          if (!pf.present[i] || !pf.present[i - 1] || pf.action[i] <= 10) continue;
+          const dmg = pf.percent[i] - pf.percent[i - 1];
+          if (dmg > 0.2) this.hits.push({ fi: i, idx: pl.index, dmg, by: pf.lastHitBy[i], shield: false });
+          else if (Melee.A.isShielding(pf.action[i]) && pf.shield[i - 1] - pf.shield[i] > 1.5) this.hits.push({ fi: i, idx: pl.index, dmg: pf.shield[i - 1] - pf.shield[i], by: -1, shield: true });
+        }
+      }
+      this.hits.sort((a, b) => a.fi - b.fi);
+    }
     drawFighter(pf, pl, i, X, Y, sc, u, isFollower) {
       if (!pf || !pf.present[i]) return;
       const a = pf.action[i];
       if (a <= 10) return;
-      const ctx = this.ctx;
-      const ch = Melee.CHARACTERS[pl.charId] || { color: '#999', h: 15 };
-      let charId = Melee.INTERNAL_TO_EXTERNAL[pf.ichar[i]]; const cdef = Melee.CHARACTERS[charId] || ch;
-      let h = cdef.h || 15, w = h * ((charId === 15 || charId === 4) ? 0.95 : 0.55);
-      if (isFollower) { h *= 0.92; w *= 0.92; }
-      let x = pf.x[i], y = pf.y[i];
-      const flags = pf.flags[i];
-      const inHitlag = (flags & 0x20) !== 0 || pf.hitlag[i] > 0;
-      const inHitstun = ((flags >>> 16) & 0x02) !== 0;
-      if (inHitlag) x += Math.sin(i * 2.7) * 0.8;
-      let rot = 0;
-      if (Melee.A.isCrouch(a)) { h *= 0.62; w *= 1.15; }
-      else if (Melee.A.isDown(a)) { const hh = h; h = hh * 0.32; w = hh * 0.95; }
-      else if (a >= 87 && a <= 91) rot = (pf.aframe[i] || 0) * 0.35 * pf.facing[i];
-      else if (a === 236) { w *= 1.1; h *= 0.9; }
-      const px = X(x), py = Y(y), pw = w * sc, ph = h * sc;
-      const base = cdef.color, port = PORT[pl.index];
-      ctx.save();
-      ctx.translate(px, py);
-      if (rot) { ctx.translate(0, -ph / 2); ctx.rotate(rot); ctx.translate(0, ph / 2); }
-      // revival platform
-      if (a === 12 || a === 13) { ctx.fillStyle = 'rgba(230,240,255,.7)'; ctx.fillRect(-pw * 1.1, 0, pw * 2.2, 2 * sc); }
-      // shadow
-      ctx.fillStyle = 'rgba(0,0,0,.35)'; ctx.beginPath(); ctx.ellipse(0, 1 * sc, pw * 0.6, 1.4 * sc, 0, 0, Math.PI * 2); ctx.fill();
-      // body
-      const r = Math.min(pw, ph) / 2;
-      const grad = ctx.createLinearGradient(-pw / 2, -ph, pw / 2, 0);
-      grad.addColorStop(0, shade(base.startsWith('#') ? base : '#888888', 40)); grad.addColorStop(1, shade(base.startsWith('#') ? base : '#888888', -30));
-      ctx.fillStyle = grad;
-      ctx.beginPath(); ctx.roundRect(-pw / 2, -ph, pw, ph, r); ctx.fill();
-      ctx.lineWidth = Math.max(2, 2.6 * u); ctx.strokeStyle = inHitstun ? '#ff5050' : port;
-      if (inHitstun) { ctx.shadowColor = '#ff3030'; ctx.shadowBlur = 12 * u; }
-      ctx.stroke(); ctx.shadowBlur = 0;
-      // invincibility flash
-      if (pf.hurtbox[i] && (i >> 2) % 2 === 0) { ctx.fillStyle = 'rgba(255,255,255,.55)'; ctx.beginPath(); ctx.roundRect(-pw / 2, -ph, pw, ph, r); ctx.fill(); }
-      // face / visor
-      const f = pf.facing[i] || 1;
-      if (!Melee.A.isDown(a)) {
-        ctx.fillStyle = '#fff';
-        ctx.beginPath(); ctx.ellipse(f * pw * 0.2, -ph * 0.78, Math.max(1.5, pw * 0.13), Math.max(1.5, ph * 0.07), 0, 0, Math.PI * 2); ctx.fill();
-        ctx.fillStyle = '#111'; ctx.beginPath(); ctx.arc(f * pw * 0.26, -ph * 0.78, Math.max(1, pw * 0.06), 0, Math.PI * 2); ctx.fill();
+      const ctx = this.ctx, port = PORT[pl.index];
+      const charId = Melee.INTERNAL_TO_EXTERNAL[pf.ichar[i]] != null ? Melee.INTERNAL_TO_EXTERNAL[pf.ichar[i]] : pl.charId;
+      const cdef = Melee.CHARACTERS[charId] || { h: 15 };
+      const s = Renderer.st(pf, i);
+      const fx = this.opts.hitfx !== false;
+      // revival platform + ground shadow
+      if (a === 12 || a === 13) { ctx.fillStyle = 'rgba(230,240,255,.7)'; ctx.fillRect(X(pf.x[i]) - 10 * sc, Y(pf.y[i]), 20 * sc, 2 * sc); }
+      if (!pf.airborne[i]) {
+        ctx.fillStyle = 'rgba(0,0,0,.35)'; ctx.beginPath(); ctx.ellipse(X(pf.x[i]), Y(pf.y[i]) + 1 * sc, cdef.h * .3 * sc, 1.3 * sc, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = port; ctx.globalAlpha = .55; ctx.lineWidth = Math.max(1.5, 2 * u); ctx.stroke(); ctx.globalAlpha = 1;
       }
-      // attack swoosh (normal attacks + specials)
-      if ((a >= 44 && a <= 69) || a >= 341 || (a >= 212 && a <= 222)) {
-        const frac = Math.min(1, (pf.aframe[i] || 0) / 18);
-        ctx.strokeStyle = 'rgba(255,255,255,' + (0.55 * (1 - frac * 0.6)) + ')'; ctx.lineWidth = Math.max(2, 3 * u);
-        ctx.beginPath();
-        const ang0 = a === 56 || a === 63 || a === 68 ? -Math.PI * 0.9 : a === 57 || a === 64 || a === 69 ? Math.PI * 0.2 : -Math.PI * 0.35;
-        const cx = 0, cy = -ph * 0.55, rr = Math.max(pw, ph) * 0.75;
-        if (f > 0) ctx.arc(cx, cy, rr, ang0, ang0 + Math.PI * 0.7 * (0.4 + frac));
-        else ctx.arc(cx, cy, rr, Math.PI - ang0 - Math.PI * 0.7 * (0.4 + frac), Math.PI - ang0);
-        ctx.stroke();
+      // hitlag shake (defender only, like the game), hit flash, hitstun glow, invulnerability
+      let shake = null, flash = 0, glow = null, outline = null, alpha = 1;
+      if (s.hitlag && s.defender && fx) { const k = i * 12.9898; shake = [(Math.sin(k) * 43758.5453 % 1) * 1.1, (Math.cos(k) * 24634.6345 % 1) * .7]; }
+      if (s.hitlag && fx) {
+        const start = this.runStart(pf, i, (j) => Renderer.st(pf, j).hitlag, 30);
+        flash = Math.max(0, .75 - (i - start) * .15) * (s.defender ? 1 : .5);
       }
-      ctx.restore();
-      // shield
+      if (s.hitstun) { glow = { color: '#ff3b3b', blur: 7 * u }; outline = '#ff4a4a'; }
+      if (s.inv) { if ((i >> 2) % 2 === 0) { outline = '#ffffff'; glow = { color: '#ffffff', blur: 10 * u }; } }
+      if (s.intang || a === 236 || a === 233 || a === 234 || a === 235) { alpha = s.intang ? .55 : alpha; if (s.intang) outline = '#9ad0ff'; }
+      const fig = Fighters.draw(ctx, { pf, i, X, Y, sc, u, h: cdef.h || 15, charId, costume: pl.costume, follower: isFollower, shake, flash, glow, outline, alpha, trails: fx });
+      // shield bubble
       if (Melee.A.isShielding(a)) {
         const sr = (4 + 9 * Math.max(0, pf.shield[i]) / 60) * sc;
-        ctx.save(); ctx.globalAlpha = 0.38; ctx.fillStyle = port;
-        ctx.beginPath(); ctx.arc(px, py - ph * 0.5, sr, 0, Math.PI * 2); ctx.fill();
+        ctx.save(); ctx.globalAlpha = s.powershield ? 0.6 : 0.38; ctx.fillStyle = s.powershield ? '#ffffff' : port;
+        ctx.beginPath(); ctx.arc(fig.chest[0], fig.chest[1], sr, 0, Math.PI * 2); ctx.fill();
         ctx.globalAlpha = 0.8; ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.2 * u; ctx.stroke(); ctx.restore();
       }
+      let ty = fig.headTop - 12 * u;
+      // hitstun / hitlag meters
+      if (this.opts.meters !== false && !isFollower) ty = this.drawMeters(pf, i, s, fig, ty, u);
       // label
       if (!isFollower && this.opts.names) {
-        ctx.fillStyle = port; const ty = py - ph - 10 * u;
+        const px = fig.hip[0];
+        ctx.fillStyle = port;
         ctx.beginPath(); ctx.moveTo(px - 6 * u, ty - 8 * u); ctx.lineTo(px + 6 * u, ty - 8 * u); ctx.lineTo(px, ty); ctx.closePath(); ctx.fill();
         ctx.font = `800 ${13 * u}px system-ui, sans-serif`; ctx.textAlign = 'center';
         ctx.fillText('P' + pl.port, px, ty - 11 * u);
       }
       if (this.opts.labels && !isFollower) {
         ctx.font = `${11 * u}px system-ui, sans-serif`; ctx.fillStyle = '#cfd6e2'; ctx.textAlign = 'center';
-        ctx.fillText(Melee.actionName(a), px, py + 16 * u);
+        ctx.fillText(Melee.actionName(a), fig.hip[0], Y(pf.y[i]) + 16 * u);
+      }
+    }
+    drawMeters(pf, i, s, fig, ty, u) {
+      const ctx = this.ctx, px = fig.hip[0], bw = 46 * u, bh = 5 * u;
+      const bar = (y, frac, col, label) => {
+        ctx.fillStyle = 'rgba(0,0,0,.65)'; ctx.beginPath(); ctx.roundRect(px - bw / 2 - 2 * u, y - 2 * u, bw + 4 * u, bh + 4 * u, 3 * u); ctx.fill();
+        ctx.fillStyle = col; ctx.fillRect(px - bw / 2, y, bw * Math.max(0, Math.min(1, frac)), bh);
+        ctx.font = `800 ${10 * u}px system-ui, sans-serif`; ctx.textAlign = 'left'; ctx.lineWidth = 3 * u; ctx.strokeStyle = 'rgba(0,0,0,.8)';
+        ctx.strokeText(label, px + bw / 2 + 5 * u, y + bh + 1 * u); ctx.fillStyle = col; ctx.fillText(label, px + bw / 2 + 5 * u, y + bh + 1 * u);
+      };
+      if (s.hitstun && pf.hitstun[i] > 0) {
+        const start = this.runStart(pf, i, (j) => Renderer.st(pf, j).hitstun);
+        let mx = 0; for (let j = start; j <= i; j++) mx = Math.max(mx, pf.hitstun[j]);
+        ty -= bh + 8 * u; bar(ty, pf.hitstun[i] / (mx || 1), '#ff5a5a', Math.ceil(pf.hitstun[i]) + 'f stun');
+      }
+      if (s.hitlag) {
+        const start = this.runStart(pf, i, (j) => Renderer.st(pf, j).hitlag, 40);
+        let left = pf.hitlag[i], total;
+        if (left > 0) { total = 0; for (let j = start; j <= i; j++) total = Math.max(total, pf.hitlag[j]); }
+        else { left = 1; total = 1; } // older replays: only the flag is known
+        ty -= bh + 8 * u; bar(ty, left / (total || 1), '#ffd23f', pf.hitlag[i] > 0 ? Math.ceil(pf.hitlag[i]) + 'f lag' : 'hitlag');
+      }
+      // just became actionable after hitstun
+      if (!s.hitstun && pf.action[i] > 10) {
+        let k = 0; while (k < 14 && i - k - 1 > 0 && !Renderer.st(pf, i - k - 1).hitstun) k++;
+        if (k < 14 && i - k - 1 > 0 && Renderer.st(pf, i - k - 1).hitstun) {
+          ctx.save(); ctx.globalAlpha = 1 - k / 14; ctx.font = `800 ${10.5 * u}px system-ui, sans-serif`; ctx.textAlign = 'center';
+          ty -= 14 * u; ctx.lineWidth = 3 * u; ctx.strokeStyle = 'rgba(0,0,0,.8)'; ctx.strokeText('ACTIONABLE', px, ty + 9 * u);
+          ctx.fillStyle = '#3ddc84'; ctx.fillText('ACTIONABLE', px, ty + 9 * u); ctx.restore();
+        }
+      }
+      return ty;
+    }
+    drawTrajectories(i, X, Y, sc, u) {
+      const ctx = this.ctx;
+      for (const pl of this.players) {
+        const pf = this.g.players[pl.index].leader;
+        if (!this.alive(pf, i)) continue;
+        const s = Renderer.st(pf, i);
+        const inKB = s.hitstun || (pf.kbX && Math.hypot(pf.kbX[i], pf.kbY[i]) > 0.3 && Melee.A.isDamaged(pf.action[i]));
+        if (!inKB && !s.hitlag) continue;
+        const h = (Melee.CHARACTERS[pl.charId] || { h: 15 }).h * .5;
+        const start = this.runStart(pf, i, (j) => { const q = Renderer.st(pf, j); return q.hitstun || q.hitlag; });
+        ctx.save(); ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+        // SDI: movement while frozen in hitlag
+        let sdi = false;
+        for (let j = Math.max(start + 1, i - 40); j <= i; j++) {
+          if (!Renderer.st(pf, j).hitlag || !Renderer.st(pf, j - 1).hitlag) continue;
+          const dx = pf.x[j] - pf.x[j - 1], dy = pf.y[j] - pf.y[j - 1];
+          if (Math.hypot(dx, dy) < 0.05) continue;
+          sdi = true;
+          const ax = X(pf.x[j - 1]), ay = Y(pf.y[j - 1] + h), bx = X(pf.x[j]), by = Y(pf.y[j] + h);
+          ctx.strokeStyle = '#3fd6ff'; ctx.lineWidth = 2.5 * u; ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+          const ang = Math.atan2(by - ay, bx - ax); ctx.fillStyle = '#3fd6ff'; ctx.beginPath();
+          ctx.moveTo(bx + Math.cos(ang) * 5 * u, by + Math.sin(ang) * 5 * u); ctx.lineTo(bx + Math.cos(ang + 2.4) * 5 * u, by + Math.sin(ang + 2.4) * 5 * u); ctx.lineTo(bx + Math.cos(ang - 2.4) * 5 * u, by + Math.sin(ang - 2.4) * 5 * u); ctx.fill();
+        }
+        if (sdi && s.hitlag) { ctx.font = `800 ${10 * u}px system-ui, sans-serif`; ctx.fillStyle = '#3fd6ff'; ctx.textAlign = 'left'; ctx.fillText('SDI', X(pf.x[i]) + 10 * u, Y(pf.y[i] + h) - 6 * u); }
+        if (inKB) {
+          // where they've been since the hit (solid) and where they're going (dotted) until hitstun ends
+          const left = Math.ceil(pf.hitstun[i] || 0) + 10;
+          const end = Math.min(this.g.frameCount - 1, i + left);
+          ctx.strokeStyle = PORT[pl.index]; ctx.lineWidth = 2 * u;
+          ctx.globalAlpha = .55; ctx.beginPath();
+          for (let j = start; j <= i; j++) { const px = X(pf.x[j]), py = Y(pf.y[j] + h); j === start ? ctx.moveTo(px, py) : ctx.lineTo(px, py); }
+          ctx.stroke();
+          ctx.setLineDash([3 * u, 5 * u]); ctx.globalAlpha = .8; ctx.beginPath();
+          let lastJ = i;
+          for (let j = i; j <= end; j++) { if (!pf.present[j] || pf.action[j] <= 10) break; const px = X(pf.x[j]), py = Y(pf.y[j] + h); j === i ? ctx.moveTo(px, py) : ctx.lineTo(px, py); lastJ = j; }
+          ctx.stroke(); ctx.setLineDash([]);
+          if (lastJ > i) { ctx.fillStyle = PORT[pl.index]; ctx.beginPath(); ctx.arc(X(pf.x[lastJ]), Y(pf.y[lastJ] + h), 3 * u, 0, Math.PI * 2); ctx.fill(); }
+          // knockback vector + launch angle
+          if (pf.kbX) {
+            const kx = pf.kbX[i], ky = pf.kbY[i], mag = Math.hypot(kx, ky);
+            if (mag > 0.3) {
+              const ox = X(pf.x[i]), oy = Y(pf.y[i] + h), L = Math.min(mag * 6, 40) * sc;
+              const ang = Math.atan2(-ky, kx), ex = ox + Math.cos(ang) * L, ey = oy + Math.sin(ang) * L;
+              ctx.globalAlpha = .95; ctx.strokeStyle = '#ff9a3c'; ctx.lineWidth = 3 * u; ctx.beginPath(); ctx.moveTo(ox, oy); ctx.lineTo(ex, ey); ctx.stroke();
+              ctx.fillStyle = '#ff9a3c'; ctx.beginPath(); ctx.moveTo(ex + Math.cos(ang) * 7 * u, ey + Math.sin(ang) * 7 * u); ctx.lineTo(ex + Math.cos(ang + 2.5) * 7 * u, ey + Math.sin(ang + 2.5) * 7 * u); ctx.lineTo(ex + Math.cos(ang - 2.5) * 7 * u, ey + Math.sin(ang - 2.5) * 7 * u); ctx.fill();
+              let deg = Math.round(Math.atan2(ky, Math.abs(kx)) * 180 / Math.PI);
+              ctx.font = `800 ${10 * u}px system-ui, sans-serif`; ctx.textAlign = 'center'; ctx.lineWidth = 3 * u; ctx.strokeStyle = 'rgba(0,0,0,.8)';
+              const lbl = `${deg}° · ${mag.toFixed(1)}`; ctx.strokeText(lbl, ex, ey - 9 * u); ctx.fillText(lbl, ex, ey - 9 * u);
+            }
+          }
+        }
+        ctx.restore();
+      }
+    }
+    drawHitFx(i, X, Y, sc, u) {
+      if (!this.hits) this.buildHits();
+      const ctx = this.ctx;
+      // binary search for hits in (i-45, i]
+      let lo = 0, hi = this.hits.length;
+      while (lo < hi) { const m = (lo + hi) >> 1; if (this.hits[m].fi <= i - 45) lo = m + 1; else hi = m; }
+      for (let k = lo; k < this.hits.length && this.hits[k].fi <= i; k++) {
+        const ht = this.hits[k], d = i - ht.fi;
+        const pf = this.g.players[ht.idx].leader;
+        const h = (Melee.CHARACTERS[(this.players.find((p) => p.index === ht.idx) || {}).charId] || { h: 15 }).h;
+        let x = pf.x[ht.fi], y = pf.y[ht.fi] + h * .55;
+        const atk = this.g.players[ht.by] && this.g.players[ht.by].leader;
+        if (atk && atk.present[ht.fi]) x += Math.sign(atk.x[ht.fi] - x) * h * .18;
+        const cx = X(x), cy = Y(y);
+        ctx.save();
+        if (d <= 12) { // spark
+          const big = Math.min(1, Math.sqrt(ht.dmg) / 4.5), t = d / 12, R = (8 + 22 * big) * u * (0.6 + t * .8);
+          ctx.globalAlpha = 1 - t; ctx.translate(cx, cy); ctx.rotate(ht.fi * .7);
+          ctx.fillStyle = ht.shield ? '#7fc8ff' : (ht.dmg >= 12 ? '#ff8a2a' : '#ffe680');
+          ctx.beginPath();
+          for (let r = 0; r < 16; r++) { const ang = r * Math.PI / 8, rr = r % 2 ? R * .38 : R; r ? ctx.lineTo(Math.cos(ang) * rr, Math.sin(ang) * rr) : ctx.moveTo(rr, 0); }
+          ctx.closePath(); ctx.fill();
+          ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(0, 0, R * .28, 0, Math.PI * 2); ctx.fill();
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+        }
+        if (!ht.shield && ht.dmg >= 0.9) { // damage number, beside the victim on the side away from the attacker
+          const t = d / 45;
+          ctx.globalAlpha = t < .6 ? 1 : 1 - (t - .6) / .4;
+          const side = atk && atk.present[ht.fi] ? (atk.x[ht.fi] > pf.x[ht.fi] ? -1 : 1) : 1;
+          ctx.font = `italic 900 ${(14 + Math.min(10, ht.dmg * .5)) * u}px system-ui, sans-serif`; ctx.textAlign = side > 0 ? 'left' : 'right';
+          const nx = cx + side * (h * .35 * sc + 8 * u), ny = cy - 6 * u - d * 0.7 * u;
+          ctx.lineWidth = 4 * u; ctx.strokeStyle = 'rgba(0,0,0,.85)'; ctx.strokeText('+' + Math.round(ht.dmg) + '%', nx, ny);
+          ctx.fillStyle = PORT[ht.by] || '#fff'; ctx.fillText('+' + Math.round(ht.dmg) + '%', nx, ny);
+        }
+        ctx.restore();
       }
     }
     drawOffscreen(i, X, Y, W, H, u) {
@@ -360,7 +480,8 @@ const Viewer = (() => {
 
   // ---------------------------------------------------------------- UI
   const V = { game: null, an: null, path: null, fi: 0, playing: false, speed: 1, r: null, inF: null, outF: null, acc: 0, last: 0, loadingPath: null };
-  const opts = JSON.parse(localStorage.getItem('sv.viewerOpts') || '{"inputs":true,"labels":false,"follow":true}');
+  const opts = Object.assign({ inputs: true, labels: false, follow: true, hitfx: true, meters: true, traj: true, frameInfo: true },
+    JSON.parse(localStorage.getItem('sv.viewerOpts') || '{}'));
 
   function mount() {
     const root = $('#viewerRoot');
@@ -465,13 +586,14 @@ const Viewer = (() => {
       V.fi = Math.max(0, Math.min(game.frameCount - 1, frame != null ? frame + FO : FO - 40));
       $('#vEmpty').classList.add('hidden');
       resize(); V.r.updateCamera(V.fi, true); draw(); renderSide(); drawTimeline();
+      for (const t of [300, 1000]) setTimeout(() => { if (V.game === game && !V.playing) draw(); }, t); // icons / costume colors arrive async
       if (frame != null) play();
     } catch (e) {
       $('#vEmpty').innerHTML = `<div class="bad">Couldn't open replay: ${esc(e.message)}</div>`;
     }
   }
 
-  function draw() { if (V.r) { V.r.draw(V.fi); updateTime(); } }
+  function draw() { if (V.r) { V.r.draw(V.fi); updateTime(); renderFrameInfo(); } }
   function updateTime() {
     const f = V.fi - FO, tot = V.game.lastFrame;
     const t = (x) => { const s = Math.max(0, x) / 60; return Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0'); };
@@ -540,11 +662,11 @@ const Viewer = (() => {
     $('#vSide').innerHTML = `
       <div class="row" style="margin-bottom:8px">${pls.map((pl) => `${charBadge(pl.charId, false, pl.costume)} <b style="font-size:12.5px">${esc(name(pl))}</b>`).join(' <span class="muted">vs</span> ')}</div>
       <div class="muted" style="font-size:12px;margin-bottom:12px">${esc(Melee.stageName(g.settings.stageId))} · ${row ? App.fmtDateTime(row.start) : ''} · ${App.fmtDur(g.frameCount)}</div>
-      <div class="row" style="margin-bottom:10px;font-size:12.5px">
-        <label class="chk"><input type="checkbox" id="oInputs" ${opts.inputs ? 'checked' : ''}> Inputs</label>
-        <label class="chk"><input type="checkbox" id="oLabels" ${opts.labels ? 'checked' : ''}> Action names</label>
-        <label class="chk"><input type="checkbox" id="oFollow" ${opts.follow ? 'checked' : ''}> Follow camera</label>
+      <div class="vopts">
+        ${[['inputs', 'Inputs'], ['labels', 'Action names'], ['follow', 'Follow camera'], ['hitfx', 'Hit effects'], ['meters', 'Hitstun/hitlag meters'], ['traj', 'Knockback & SDI'], ['frameInfo', 'Frame data']]
+          .map(([k, l]) => `<label class="chk"><input type="checkbox" data-opt="${k}" ${opts[k] ? 'checked' : ''}> ${l}</label>`).join('')}
       </div>
+      <div id="vFrame"></div>
       <h3>Punishes <span class="faint" style="font-weight:400">(${conv.length})</span></h3>
       <div id="vPuns">${conv.map((c, k) => {
         const atk = pls.find((p) => p.index === c.attacker);
@@ -552,11 +674,47 @@ const Viewer = (() => {
       }).join('')}</div>
       <h3 style="margin-top:16px">Shortcuts</h3>
       <div class="muted" style="font-size:12px;line-height:1.9"><span class="kbd">Space</span> play/pause · <span class="kbd">←</span><span class="kbd">→</span> frame step · <span class="kbd">Shift</span>+arrows ±5s · <span class="kbd">J</span><span class="kbd">L</span> ±10s · <span class="kbd">[</span><span class="kbd">]</span> speed · <span class="kbd">I</span><span class="kbd">O</span> clip in/out · <span class="kbd">F</span> camera</div>`;
-    $('#oInputs').onchange = (e) => { opts.inputs = e.target.checked; saveOpts(); };
-    $('#oLabels').onchange = (e) => { opts.labels = e.target.checked; saveOpts(); };
-    $('#oFollow').onchange = (e) => { opts.follow = e.target.checked; saveOpts(); };
+    $$('#vSide [data-opt]').forEach((el) => el.onchange = () => { opts[el.dataset.opt] = el.checked; saveOpts(); renderFrameInfo(true); });
+    renderFrameInfo(true);
     $$('#vPuns .pun').forEach((el) => el.onclick = () => { seek(+el.dataset.f + FO - 45, true); play(); });
     V.punList = conv;
+  }
+  // live per-player frame data under the options
+  let fiTick = 0;
+  function renderFrameInfo(force) {
+    const box = $('#vFrame'); if (!box || !V.game) return;
+    if (!opts.frameInfo) { box.innerHTML = ''; return; }
+    if (!force && V.playing && (++fiTick % 3)) return;
+    const i = V.fi, g = V.game;
+    const num = (v, d) => (Math.abs(v) < 0.005 ? '0' : v.toFixed(d == null ? 2 : d));
+    box.innerHTML = `<h3>Frame data</h3>` + g.settings.players.map((pl) => {
+      const pf = g.players[pl.index].leader;
+      if (!pf.present[i]) return '';
+      const a = pf.action[i], s = Renderer.st(pf, i);
+      const chips = [];
+      if (a <= 10) chips.push('<span class="fchip dead">KO</span>');
+      if (s.hitstun) chips.push(`<span class="fchip stun">Hitstun ${Math.ceil(pf.hitstun[i])}f</span>`);
+      if (s.hitlag) chips.push(`<span class="fchip lag">Hitlag${pf.hitlag[i] > 0 ? ' ' + Math.ceil(pf.hitlag[i]) + 'f' : ''}${s.defender ? '' : ' (attacker)'}</span>`);
+      if (s.inv) chips.push('<span class="fchip inv">Invincible</span>');
+      if (s.intang) chips.push('<span class="fchip int">Intangible</span>');
+      if (s.powershield) chips.push('<span class="fchip inv">Powershield</span>');
+      if (s.fastfall) chips.push('<span class="fchip">Fastfall</span>');
+      if (a >= 70 && a <= 74 && pf.lcancel[i]) chips.push(pf.lcancel[i] === 1 ? '<span class="fchip ok">L-cancel ✓</span>' : '<span class="fchip stun">Missed L-cancel</span>');
+      chips.push(`<span class="fchip">${pf.airborne[i] ? 'Airborne' : 'Grounded'}</span>`);
+      const kb = pf.kbX ? Math.hypot(pf.kbX[i], pf.kbY[i]) : 0;
+      const selfX = pf.kbX ? (pf.airborne[i] ? pf.selfAirX[i] : pf.selfGroundX[i]) : 0;
+      return `<div class="fcard" style="border-left-color:${PORT[pl.index]}">
+        <div class="fcard-h">${charBadge(pl.charId, false, pl.costume)}<b>${esc(Melee.actionName(a))}</b><span class="faint">#${a} · f${Math.floor(pf.aframe[i] || 0)}</span></div>
+        <div class="fchips">${chips.join('')}</div>
+        <div class="fgrid">
+          <span>Percent</span><b>${pf.percent[i].toFixed(1)}%</b>
+          <span>Shield</span><b>${pf.shield[i].toFixed(1)}</b>
+          <span>Jumps left</span><b>${pf.jumps[i]}</b>
+          <span>Position</span><b>${num(pf.x[i], 1)}, ${num(pf.y[i], 1)}</b>
+          ${pf.kbX ? `<span>Self speed</span><b>${num(selfX)}, ${num(pf.selfY[i])}</b>
+          <span>Knockback</span><b>${kb > 0.005 ? `${num(pf.kbX[i])}, ${num(pf.kbY[i])} <span class="faint">(${kb.toFixed(2)})</span>` : '–'}</b>` : ''}
+        </div></div>`;
+    }).join('');
   }
   const fmtF = (f) => { const s = Math.max(0, f) / 60; return Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0'); };
   function highlightPunish() {

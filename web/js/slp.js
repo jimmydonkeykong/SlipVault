@@ -107,8 +107,8 @@
     }
   }
 
-  function makePlayerFrames(n) {
-    return {
+  function makePlayerFrames(n, full) {
+    const pf = {
       present: new Uint8Array(n),
       x: new Float32Array(n), y: new Float32Array(n), facing: new Int8Array(n),
       percent: new Float32Array(n), shield: new Float32Array(n), action: new Uint16Array(n),
@@ -119,6 +119,11 @@
       joyX: new Float32Array(n), joyY: new Float32Array(n), cX: new Float32Array(n), cY: new Float32Array(n),
       trig: new Float32Array(n), buttons: new Uint16Array(n),
     };
+    if (full) { // viewer only: speeds (replay v3.5.0+)
+      pf.selfAirX = new Float32Array(n); pf.selfY = new Float32Array(n); pf.selfGroundX = new Float32Array(n);
+      pf.kbX = new Float32Array(n); pf.kbY = new Float32Array(n);
+    }
+    return pf;
   }
 
   /**
@@ -212,7 +217,7 @@
     const n = Math.max(1, maxFrame + FRAME_OFFSET + 1);
     game.frameCount = n;
     for (const pl of settings.players) {
-      game.players[pl.index] = { leader: makePlayerFrames(n), follower: pl.charId === 14 ? makePlayerFrames(n) : null };
+      game.players[pl.index] = { leader: makePlayerFrames(n, !!opts.items), follower: pl.charId === 14 ? makePlayerFrames(n, !!opts.items) : null };
     }
     const items = opts.items ? new Array(n) : null;
     game.items = items;
@@ -260,6 +265,11 @@
           }
           if (sz >= 0x34) { pf.jumps[fi] = u8[p + 0x32]; pf.lcancel[fi] = u8[p + 0x33]; }
           if (sz >= 0x34 + 1) pf.hurtbox[fi] = u8[p + 0x34];
+          if (pf.kbX && sz >= 0x48) {
+            pf.selfAirX[fi] = dv.getFloat32(p + 0x35); pf.selfY[fi] = dv.getFloat32(p + 0x39);
+            pf.kbX[fi] = dv.getFloat32(p + 0x3d); pf.kbY[fi] = dv.getFloat32(p + 0x41);
+            pf.selfGroundX[fi] = dv.getFloat32(p + 0x45);
+          }
           if (sz >= 0x4c) pf.hitlag[fi] = dv.getFloat32(p + 0x49);
           break;
         }

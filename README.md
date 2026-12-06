@@ -28,7 +28,12 @@ The exe is a PyInstaller bundle. It unpacks itself to a temp folder on each laun
 - **Sets**: games against the same opponent within 10 minutes are grouped into sets with scores. Play a whole set in Dolphin, or export it as a single MP4.
 - **Highlights**: your biggest punishes and 0-to-deaths across all replays (or the ones done to you), with one-click watch and clip export.
 - **Stats**: win rate over time, matchup and stage tables, a matchup × stage heatmap, you-vs-opponents performance, kill moves and openers, rivals (nemesis and favorite victim), win rate by hour, plus a "Clutch & luck" section (last-stock record, comebacks, blown leads, first-blood win rate, luck index…).
-- **Built-in viewer**: a 2D replay player with stage geometry, fighters (shield, hitstun, invincibility, attacks), items, KO effects, HUD, controller input display, a punish timeline, frame stepping, speed control, and clip in/out points.
+- **Built-in viewer**: a 2D replay player with stage geometry, items, KO effects, HUD, controller input display, a punish timeline, frame stepping, speed control, and clip in/out points.
+  - *Articulated fighters*: every character is drawn as a posed figure (not a pill) with its own proportions and features (caps, ears, tails, capes, swords, Samus's cannon, Peach's dress…), animated from the action state and frame counter, with costume colors taken from the stock icon and motion trails on attacks.
+  - *Hitstun & hitlag*: hitstun meters with frames remaining, hitlag bars (attacker and defender), defender shake and hit flash during hitlag, an "ACTIONABLE" cue when hitstun ends, red hitstun outlines and invincible/intangible states.
+  - *Knockback & SDI*: knockback vector with launch angle and speed, the launch path (where they went and where they're going), and SDI inputs drawn as arrows during hitlag.
+  - *Hit effects*: hit sparks sized by damage, shield-hit sparks, and floating damage numbers.
+  - *Frame data panel*: live action state, frame counter, hitstun/hitlag, invincibility, L-cancel, jumps, position, self-induced speed and knockback for each player.
 - **MP4 export**:
   - *Real gameplay*: renders through Slippi's playback Dolphin with frame and audio dumping, then encodes with ffmpeg (H.264 + AAC, sound effects and music mixed). Runs as a background queue, supports clips, and can combine whole sets into one video.
   - *Quick render*: records the built-in 2D viewer (with inputs) to MP4. No ISO needed.
