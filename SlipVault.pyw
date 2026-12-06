@@ -62,4 +62,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 4 and sys.argv[1] == "--pick":  # file-picker child (see server.pick)
+        server.pick_child(sys.argv[2], sys.argv[3])
+    else:
+        main()

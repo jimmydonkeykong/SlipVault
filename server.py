@@ -10,6 +10,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -20,7 +21,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP_NAME = "SlipVault"
 APP_VERSION = "1.0.0"
-HERE = os.path.dirname(os.path.abspath(__file__))
+FROZEN = getattr(sys, "frozen", False)  # running as a PyInstaller-built SlipVault.exe
+HERE = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(HERE, "web")
 APPDATA = os.environ.get("APPDATA") or os.path.expanduser("~")
 DATA = os.path.join(APPDATA, APP_NAME)
@@ -605,23 +607,45 @@ def install_ffmpeg():
 
 # ---------------------------------------------------------------- dialogs
 def pick(kind, title="", filetypes=None):
-    """Native file/folder picker via tkinter in a child process (keeps the server responsive)."""
-    script = (
-        "import tkinter as t, tkinter.filedialog as fd, sys, json\n"
-        "r=t.Tk(); r.withdraw(); r.attributes('-topmost', True)\n"
-        f"kind={kind!r}; title={title!r}; ft={json.dumps(filetypes or [])!r}\n"
-        "ft=[tuple(x) for x in json.loads(ft)] or [('All files','*.*')]\n"
-        "p = fd.askdirectory(title=title) if kind=='folder' else (fd.askopenfilenames(title=title, filetypes=ft) if kind=='files' else fd.askopenfilename(title=title, filetypes=ft))\n"
-        "print(json.dumps(list(p) if isinstance(p, tuple) else p))\n"
-    )
-    exe = sys.executable
-    if exe.lower().endswith("pythonw.exe"):
-        exe = exe[:-5] + ".exe"
-    r = subprocess.run([exe, "-c", script], capture_output=True, text=True, creationflags=NO_WINDOW)
+    """Native file/folder picker in a child process (keeps the server responsive).
+    The child is this same program started with --pick (works for both server.py and SlipVault.exe)."""
+    args = json.dumps({"kind": kind, "title": title, "filetypes": filetypes or []})
+    fd, out = tempfile.mkstemp(prefix="slipvault-pick-", suffix=".json")
+    os.close(fd)
+    if FROZEN:
+        cmd = [sys.executable, "--pick", args, out]
+    else:
+        cmd = [sys.executable, os.path.abspath(__file__), "--pick", args, out]
     try:
-        return json.loads(r.stdout.strip() or '""')
+        subprocess.run(cmd, creationflags=NO_WINDOW)
+        with open(out, encoding="utf-8") as f:
+            return json.load(f)
     except Exception:
         return ""
+    finally:
+        try:
+            os.remove(out)
+        except OSError:
+            pass
+
+
+def pick_child(args_json, out):
+    """Runs in the --pick child process: show the dialog, write the choice to `out`."""
+    import tkinter
+    import tkinter.filedialog as fd
+    a = json.loads(args_json)
+    root = tkinter.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    ft = [tuple(x) for x in a["filetypes"]] or [("All files", "*.*")]
+    if a["kind"] == "folder":
+        p = fd.askdirectory(title=a["title"])
+    elif a["kind"] == "files":
+        p = list(fd.askopenfilenames(title=a["title"], filetypes=ft))
+    else:
+        p = fd.askopenfilename(title=a["title"], filetypes=ft)
+    with open(out, "w", encoding="utf-8") as f:
+        json.dump(p or "", f)
 
 
 # ---------------------------------------------------------------- http
@@ -845,6 +869,9 @@ def serve(port=0):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "--pick":
+        pick_child(sys.argv[2], sys.argv[3])
+        sys.exit(0)
     srv = serve(int(os.environ.get("SLIPVAULT_PORT", "8765")))
     print(f"SlipVault running at http://127.0.0.1:{srv.server_address[1]}/")
     srv.serve_forever()
