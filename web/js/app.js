@@ -38,6 +38,19 @@ const App = (() => {
     const name = Melee.charName(id);
     return `<img class="si${lg ? ' lg' : ''}" src="${iconUrl(id, costume)}" alt="${esc(name)}" title="${esc(name)}" data-c="${id}" onerror="App.iconFail(this)">`;
   }
+  // Controller: the user's per-game choice (userdata ctl[playerIdx]) wins over detection from stick values.
+  function ctlOf(e, p) {
+    if (!p) return null;
+    const u = ud(e.path), set = u.ctl && u.ctl[p.idx];
+    if (set && SLP.CONTROLLERS[set]) return Object.assign({ t: set, manual: true }, SLP.CONTROLLERS[set]);
+    return SLP.controller(p.s);
+  }
+  function ctlChip(c, big) {
+    if (!c) return '';
+    const m = c.L ? `\nLeft stick: ${c.L[0]} positions, ${(c.L[1] / 10).toFixed(1)}% small steps\nC-stick: ${c.C[0]} positions, ${(c.C[1] / 10).toFixed(1)}% small steps` : '';
+    const tip = c.manual ? `${c.name} (set by you)` : `${c.name}, detected from stick values: ${c.why}${m}`;
+    return `<span class="ctl ctl-${c.t}${big ? ' lg' : ''}" title="${esc(tip)}">${esc(c.short)}${c.manual ? '' : big ? ' <i>auto</i>' : ''}</span>`;
+  }
   function charLabel(id, costume) { return `<span class="clabel">${charBadge(id, false, costume)}<span>${esc(Melee.charName(id))}</span></span>`; }
   function iconFail(img) { const t = document.createElement('span'); t.innerHTML = nameBadge(+img.dataset.c, img.classList.contains('lg')); img.replaceWith(t.firstChild); }
   function stocksHtml(left, total, char, costume) {
@@ -148,6 +161,7 @@ const App = (() => {
       oppLabel: opp ? (u.oppTag || opp.name || opp.tag || opp.code || 'Local player') : (ps.length > 2 ? ps.length + ' players' : '—'),
       event: u.event || '', round: u.round || '', fav: !!u.fav, tags: u.tags || [],
       singles: ps.length === 2,
+      meCtl: ctlOf(e, meP), oppCtl: ctlOf(e, opp),
     };
   }
   function rebuildRows() {
@@ -182,7 +196,7 @@ const App = (() => {
   }
   function readFilters() {
     F.q = $('#fSearch').value.trim().toLowerCase();
-    F.myChar = $('#fMyChar').value; F.oppChar = $('#fOppChar').value; F.stage = $('#fStage').value;
+    F.myChar = $('#fMyChar').value; F.oppChar = $('#fOppChar').value; F.oppCtl = $('#fOppCtl').value; F.stage = $('#fStage').value;
     F.result = $('#fResult').value; F.mode = $('#fMode').value; F.event = $('#fEvent').value;
     F.date = $('#fDate').value; F.fav = $('#fFav').checked;
     F.from = $('#fFrom').value ? new Date($('#fFrom').value + 'T00:00').getTime() : null;
@@ -195,6 +209,10 @@ const App = (() => {
     if (!ignoreShort && cfg.hideShortGames && r.secs < (cfg.shortGameSeconds || 30)) return false;
     if (F.myChar !== '' && F.myChar != null && (!r.isMe || String(r.me.char) !== F.myChar)) return false;
     if (F.oppChar && (!r.opp || String(r.opp.char) !== F.oppChar)) return false;
+    if (F.oppCtl) {
+      const t = r.oppCtl ? r.oppCtl.t : '';
+      if (F.oppCtl === '__none' ? (!r.opp || t) : t !== F.oppCtl) return false;
+    }
     if (F.stage && String(r.e.stage) !== F.stage) return false;
     if (F.result && r.result !== F.result) return false;
     if (F.mode && r.e.mode !== F.mode) return false;
@@ -213,7 +231,8 @@ const App = (() => {
     }
     if (F.q) {
       const ps = r.e.players.map((p) => [p.name, p.code, p.tag, Melee.charName(p.char)].join(' ')).join(' ');
-      const hay = (ps + ' ' + r.oppLabel + ' ' + r.event + ' ' + r.round + ' ' + r.tags.join(' ') + ' ' + Melee.stageName(r.e.stage) + ' ' + baseName(r.e.path) + ' ' + (r.u.note || '')).toLowerCase();
+      const ctl = r.oppCtl ? ' ' + r.oppCtl.short + ' ' + r.oppCtl.name : '';
+      const hay = (ps + ctl + ' ' + r.oppLabel + ' ' + r.event + ' ' + r.round + ' ' + r.tags.join(' ') + ' ' + Melee.stageName(r.e.stage) + ' ' + baseName(r.e.path) + ' ' + (r.u.note || '')).toLowerCase();
       if (!F.q.split(/\s+/).every((w) => hay.includes(w))) return false;
     }
     return true;
@@ -315,7 +334,7 @@ const App = (() => {
   }
 
   return {
-    state, api, $, $$, esc, charBadge, charLabel, nameBadge, iconFail, stockImg, stocksHtml, fmtDur, fmtDate, fmtDateTime, fmtTime, pct, num, baseName, gameKey,
+    state, api, $, $$, esc, charBadge, charLabel, ctlOf, ctlChip, nameBadge, iconFail, stockImg, stocksHtml, fmtDur, fmtDate, fmtDateTime, fmtTime, pct, num, baseName, gameKey,
     toast, modal, on, emit, show, boot, syncIndex, rebuildRows, applyFilters, refreshFilterOptions, refreshState,
     ud, setUd, saveUserdata, passes, myIndexIn, textOn, F,
   };

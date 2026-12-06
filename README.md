@@ -24,6 +24,7 @@ The exe is a PyInstaller bundle. It unpacks itself to a temp folder on each laun
 ## Features
 
 - **Library**: every replay in your Slippi folder(s), indexed in the background (~10 s for 1,300 games). Shows date, result, characters, stocks, opponent, stage, length and mode. Filter by your character, opponent character, stage, result, mode, tournament, date range, favorites, or free-text search. Sort by any column. Ctrl/Shift-click to select several games for batch actions.
+- **Controller detection**: SlipVault tells which controller each player used from their stick values. A GameCube controller's sticks land on hundreds of positions and step through neighbouring values as they move; a box (B0XX, Frame1…) only produces a few fixed positions; an Orca-style hybrid has an analog left stick but a button C-stick. The controller shows next to the opponent in the Library, game details and viewer, you can filter by the opponent's controller, Stats has your win rate against each, and you can override it per game in the details panel.
 - **Game details**: side-by-side stats for both players (openings/kill, damage/opening, neutral wins, L-cancel %, tech %, IPM, stage control…), highlights, tags, notes, tournament/round info.
 - **Sets**: games against the same opponent within 10 minutes are grouped into sets with scores. Play a whole set in Dolphin, or export it as a single MP4.
 - **Highlights**: your biggest punishes and 0-to-deaths across all replays (or the ones done to you), with one-click watch and clip export.

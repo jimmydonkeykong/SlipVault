@@ -153,7 +153,7 @@ const Stats = (() => {
     </div>
     <div class="grid g2" style="margin-top:14px">
       <div class="card"><h3>Matchups <span class="faint" style="font-weight:400">· click a row to filter</span></h3>${matchupTable(list)}</div>
-      <div class="card"><h3>Stages</h3>${stageTable(list)}<h3 style="margin-top:18px">Your characters</h3>${myCharTable(list)}</div>
+      <div class="card"><h3>Stages</h3>${stageTable(list)}<h3 style="margin-top:18px">Your characters</h3>${myCharTable(list)}<h3 style="margin-top:18px">Opponent's controller <span class="faint" style="font-weight:400">· detected from stick values</span></h3>${ctlTable(list)}</div>
     </div>
     <div class="card" style="margin-top:14px"><h3>Matchup × stage win rate</h3>${heatmap(list)}</div>
     <div class="grid g2" style="margin-top:14px">
@@ -187,6 +187,7 @@ const Stats = (() => {
 
     $$('[data-filter-opp]', root).forEach((tr) => tr.onclick = () => { $('#fOppChar').value = tr.dataset.filterOpp; App.applyFilters(); });
     $$('[data-filter-stage]', root).forEach((tr) => tr.onclick = () => { $('#fStage').value = tr.dataset.filterStage; App.applyFilters(); });
+    $$('[data-filter-ctl]', root).forEach((tr) => tr.onclick = () => { $('#fOppCtl').value = tr.dataset.filterCtl; App.applyFilters(); });
     $$('[data-filter-my]', root).forEach((tr) => tr.onclick = () => { $('#fMyChar').value = tr.dataset.filterMy; App.applyFilters(); });
     $$('[data-filter-q]', root).forEach((tr) => tr.onclick = () => { $('#fSearch').value = tr.dataset.filterQ; App.applyFilters(); });
     $$('.heat td[data-t]', root).forEach((td) => { td.onmousemove = (ev) => tip(td.dataset.t, ev); td.onmouseleave = () => tip(null); });
@@ -203,6 +204,11 @@ const Stats = (() => {
     const g = [...groupBy(list, (r) => r.e.stage).entries()].sort((a, b) => b[1].length - a[1].length);
     return `<table class="mtable"><tr><th>Stage</th><th>Games</th><th>W–L</th><th>Win %</th><th style="width:35%"></th></tr>` +
       g.map(([s, rs]) => { const x = wl(rs); return `<tr data-filter-stage="${s}" style="cursor:pointer"><td>${esc(Melee.stageName(s))}</td><td>${x.n}</td><td>${x.w}–${x.l}</td><td>${pct(x.rate)}</td><td>${wbar(x.rate)}</td></tr>`; }).join('') + '</table>';
+  }
+  function ctlTable(list) {
+    const g = [...groupBy(list, (r) => r.oppCtl ? r.oppCtl.t : '__none').entries()].sort((a, b) => b[1].length - a[1].length);
+    return `<table class="mtable"><tr><th>Controller</th><th>Games</th><th>W–L</th><th>Win %</th><th style="width:35%"></th></tr>` +
+      g.map(([t, rs]) => { const x = wl(rs), c = SLP.CONTROLLERS[t]; return `<tr data-filter-ctl="${t}" style="cursor:pointer"><td>${c ? `<span class="ctl lg ctl-${t}" title="${esc(c.name + ': ' + c.why)}">${esc(c.short)}</span> <span class="muted" style="font-size:12px">${esc(c.label)}</span>` : '<span class="muted">Unknown</span>'}</td><td>${x.n}</td><td>${x.w}–${x.l}</td><td>${pct(x.rate)}</td><td>${wbar(x.rate)}</td></tr>`; }).join('') + '</table>';
   }
   function myCharTable(list) {
     const g = [...groupBy(list, (r) => r.me.char).entries()].sort((a, b) => b[1].length - a[1].length);

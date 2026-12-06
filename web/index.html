@@ -28,6 +28,10 @@
       <input id="fSearch" type="search" placeholder="Search opponent, code, event, tag…">
       <select id="fMyChar" title="Your character"></select>
       <select id="fOppChar" title="Opponent character"></select>
+      <select id="fOppCtl" title="Opponent's controller (detected from their stick values)">
+        <option value="">Opponent controller</option><option value="gcc">GameCube controller</option><option value="box">Box / digital</option>
+        <option value="orca">Orca / hybrid</option><option value="analog">GCC or Orca (unsure)</option><option value="__none">Unknown</option>
+      </select>
       <select id="fStage" title="Stage"></select>
       <select id="fResult" title="Result"><option value="">Any result</option><option value="W">Wins</option><option value="L">Losses</option></select>
       <select id="fMode" title="Mode"></select>

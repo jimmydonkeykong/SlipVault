@@ -2,7 +2,7 @@
    Works in the page and in Web Workers (needs melee.js loaded first). */
 (function (root) {
   const Melee = root.Melee;
-  const INDEX_VERSION = 4;
+  const INDEX_VERSION = 6;
   const FRAME_OFFSET = 123; // frame -123 is index 0
   const PUNISH_RESET_FRAMES = 45;
 
@@ -338,6 +338,37 @@
     return cy * 3 + cx;
   }
 
+  // ---- controller detection
+  // A GameCube controller's analog sticks wander over hundreds of positions and step through
+  // neighbouring values (+/-1 unit) as they move. A box (B0XX, Frame1, ...) only produces a
+  // handful of fixed coordinates that jump straight to their target. An Orca-style hybrid has an
+  // analog left stick but a button C-stick.
+  function stickTracker() { return { px: 0, py: 0, nz: 0, jit: 0, all: new Set() }; }
+  function stickTrack(t, fx, fy) {
+    const x = Math.round(fx * 80), y = Math.round(fy * 80);
+    if (x !== t.px || y !== t.py) {
+      if ((x || y) && (t.px || t.py) && Math.abs(x - t.px) + Math.abs(y - t.py) === 1) t.jit++;
+    }
+    if (x || y) { t.nz++; t.all.add(x * 1000 + y); }
+    t.px = x; t.py = y;
+  }
+  /** 'analog' | 'digital' | null (not enough use to tell) */
+  function stickKind(t, minFrames, digMax, anaMin) {
+    if (t.nz < minFrames) return null;
+    const n = t.all.size, jit = t.jit / t.nz;
+    if (n >= anaMin && (jit >= 0.005 || n >= anaMin * 2)) return 'analog';
+    if (n <= digMax && jit < 0.01) return n >= 4 || minFrames < 100 ? 'digital' : null; // 1-3 positions: barely playing
+    return null;
+  }
+  function controllerOf(L, C) {
+    const l = stickKind(L, 200, 40, 60), c = stickKind(C, 40, 12, 25);
+    let t = null;
+    if (l === 'digital') t = 'box';
+    else if (l === 'analog') t = c === 'digital' ? 'orca' : c === 'analog' ? 'gcc' : 'analog';
+    const m = (s) => [s.all.size, Math.round(s.jit / Math.max(1, s.nz) * 1000), s.nz];
+    return { t, L: m(L), C: m(C) };
+  }
+
   function analyze(game) {
     const pls = game.settings.players;
     const n = game.frameCount;
@@ -349,6 +380,7 @@
       let prevA = -1; const hist = [];
       let prevStocks = pl.startStocks, lastAlive = 0, lastPercent = 0;
       let prevBtn = 0, prevJoy = 4, prevC = 4, prevTrig = false, gameFrames = 0;
+      const tL = stickTracker(), tC = stickTracker();
       for (let fi = 0; fi < n; fi++) {
         if (!pf.present[fi]) continue;
         const a = pf.action[fi];
@@ -389,6 +421,7 @@
           const jr = stickRegion(pf.joyX[fi], pf.joyY[fi]); if (jr !== prevJoy && jr !== 4) s.inputs++; prevJoy = jr;
           const cr = stickRegion(pf.cX[fi], pf.cY[fi]); if (cr !== prevC && cr !== 4) s.inputs++; prevC = cr;
           const tr = pf.trig[fi] > 0.3; if (tr && !prevTrig) s.inputs++; prevTrig = tr;
+          stickTrack(tL, pf.joyX[fi], pf.joyY[fi]); stickTrack(tC, pf.cX[fi], pf.cY[fi]);
           if (a >= 178 && a <= 182) s.shieldFrames++;
           if (pf.airborne[fi]) s.airFrames++;
         }
@@ -397,6 +430,7 @@
       s.endStocks = prevStocks;
       s.endPercent = Math.round(lastPercent);
       s.gameFrames = gameFrames;
+      s.ctl = controllerOf(tL, tC);
     }
 
     // ---- conversions
@@ -564,5 +598,17 @@
     };
   }
 
-  root.SLP = { parse, analyze, summarize, modeOf, INDEX_VERSION, FRAME_OFFSET };
+  const CONTROLLERS = {
+    gcc: { short: 'GCC', label: 'GameCube', name: 'GameCube controller', why: 'analog left stick and C-stick' },
+    box: { short: 'Box', label: 'Box / digital', name: 'Box / digital (B0XX, Frame1…)', why: 'only a few fixed left-stick values (could also be a keyboard)' },
+    orca: { short: 'Orca', label: 'Orca / hybrid', name: 'Orca-style hybrid', why: 'analog left stick, button C-stick' },
+    analog: { short: 'GCC/Orca', label: 'unsure', name: 'GameCube controller or Orca', why: 'analog left stick; too little C-stick use to tell' },
+  };
+  /** Controller info for a player's stats ({ t, short, name, why, L, C }) or null if unknown. */
+  function controller(s) {
+    const c = s && s.ctl; if (!c || !c.t || !CONTROLLERS[c.t]) return null;
+    return Object.assign({ t: c.t, L: c.L, C: c.C }, CONTROLLERS[c.t]);
+  }
+
+  root.SLP = { parse, analyze, summarize, modeOf, controller, CONTROLLERS, INDEX_VERSION, FRAME_OFFSET };
 })(typeof self !== 'undefined' ? self : this);

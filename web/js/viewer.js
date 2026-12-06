@@ -739,8 +739,9 @@ const Viewer = (() => {
     const row = state.rows.find((r) => r.e.path === V.path);
     const name = (pl) => pl.displayName || pl.nametag || pl.connectCode || 'Player ' + pl.port;
     const conv = an.conversions.filter((c) => c.moves.length >= 2 || c.didKill);
+    const ctl = (pl) => App.ctlChip(row ? App.ctlOf(row.e, { idx: pl.index, s: an.stats[pl.index] }) : SLP.controller(an.stats[pl.index]));
     $('#vSide').innerHTML = `
-      <div class="row" style="margin-bottom:8px">${pls.map((pl) => `${charBadge(pl.charId, false, pl.costume)} <b style="font-size:12.5px">${esc(name(pl))}</b>`).join(' <span class="muted">vs</span> ')}</div>
+      <div class="row" style="margin-bottom:8px;flex-wrap:wrap">${pls.map((pl) => `<span style="white-space:nowrap">${charBadge(pl.charId, false, pl.costume)} <b style="font-size:12.5px">${esc(name(pl))}</b>${ctl(pl)}</span>`).join(' <span class="muted">vs</span> ')}</div>
       <div class="muted" style="font-size:12px;margin-bottom:12px">${esc(Melee.stageName(g.settings.stageId))} · ${row ? App.fmtDateTime(row.start) : ''} · ${App.fmtDur(g.frameCount)}</div>
       <div class="vopts">
         <label class="chk" title="Real character models and animations, read from your own Melee ISO"><input type="checkbox" data-opt="mode3d" ${opts.mode3d ? 'checked' : ''}> 3D models (from your ISO)</label>

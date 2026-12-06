@@ -104,6 +104,15 @@ button:disabled { opacity: .45; cursor: default; }
 .stocks i.lost { background: var(--surface-3); }
 .tag { display: inline-block; background: var(--surface-3); border-radius: 5px; padding: 1px 7px; font-size: 11.5px; color: var(--text-secondary); margin-right: 4px; }
 .tag.ev { background: #1d2c40; color: #9cc4f2; }
+.ctl { display: inline-block; vertical-align: 1px; margin-left: 6px; padding: 0 5px; border-radius: 4px; font-size: 10.5px; font-weight: 600; line-height: 16px; border: 1px solid; cursor: help; white-space: nowrap; }
+.ctl i { font-style: normal; font-weight: 400; opacity: .7; }
+.ctl.lg { margin-left: 0; font-size: 11.5px; padding: 1px 7px; }
+.ctl-gcc { color: #b6a6f5; border-color: #4a3f80; background: #211c38; }
+.ctl-box { color: #8fd3f0; border-color: #2c5a70; background: #14262f; }
+.ctl-orca { color: #f3b77a; border-color: #6e4a24; background: #2c1f12; }
+.ctl-analog { color: var(--text-secondary); border-color: var(--border); background: var(--surface-3); }
+.ctl-form { grid-template-columns: 90px 1fr; gap: 8px 10px; align-items: center; }
+.ctl-form label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); font-size: 12.5px; }
 .star { color: #f5c542; }
 
 /* library table */

@@ -50,7 +50,7 @@ const Library = (() => {
       <span><span class="res ${r.result}">${r.result === 'D' ? '–' : r.result}</span></span>
       <span class="pl">${playerCell(r.me)}</span>
       <span class="pl">${r.opp ? playerCell(r.opp) : '<span class="muted">' + e.players.length + 'P</span>'}</span>
-      <span class="cell opp"><b>${esc(r.oppLabel)}</b>${r.opp && r.opp.code && r.oppLabel !== r.opp.code ? `<small>${esc(r.opp.code)}</small>` : ''}</span>
+      <span class="cell opp"><b>${esc(r.oppLabel)}${App.ctlChip(r.oppCtl)}</b>${r.opp && r.opp.code && r.oppLabel !== r.opp.code ? `<small>${esc(r.opp.code)}</small>` : ''}</span>
       <span class="cell">${esc(Melee.stageName(e.stage))}</span>
       <span class="cell">${fmtDur(e.frames)}</span>
       <span class="cell muted">${MODE_LABEL[e.mode] || esc(e.mode)}</span>
@@ -156,7 +156,12 @@ const Library = (() => {
   function renderDetail(r) {
     const d = $('#detail'); d.classList.remove('empty');
     const e = r.e; const me = r.me, op = r.opp;
-    const who = (p, label) => p ? `<div class="who">${charBadge(p.char, true, p.costume)}<b>${esc(label || p.name || p.tag || p.code || 'Player ' + p.port)}</b><small>${esc(p.code || ('Port ' + p.port))}</small><div style="margin-top:5px">${stocksHtml(p.s.endStocks, p.startStocks, p.char, p.costume)}</div></div>` : '<div></div>';
+    const who = (p, label, ctl) => p ? `<div class="who">${charBadge(p.char, true, p.costume)}<b>${esc(label || p.name || p.tag || p.code || 'Player ' + p.port)}</b><small>${esc(p.code || ('Port ' + p.port))}</small><div style="margin-top:5px">${stocksHtml(p.s.endStocks, p.startStocks, p.char, p.costume)}</div>${ctl ? `<div style="margin-top:5px">${App.ctlChip(ctl, true)}</div>` : ''}</div>` : '<div></div>';
+    const ctlSel = (p, id) => {
+      const set = r.u.ctl && r.u.ctl[p.idx], auto = SLP.controller(p.s);
+      const opts = Object.entries(SLP.CONTROLLERS).filter(([k]) => k !== 'analog').map(([k, c]) => `<option value="${k}"${set === k ? ' selected' : ''}>${esc(c.name)}</option>`).join('');
+      return `<select class="inp" id="${id}" title="Detected from stick values unless you pick one"><option value="">Auto: ${esc(auto ? auto.name : 'unknown')}</option>${opts}</select>`;
+    };
     const score = r.result === 'W' ? '<span class="ok">WIN</span>' : r.result === 'L' ? '<span class="bad">LOSS</span>' : 'vs';
     const hl = (e.highlights || []).map((h, i) => {
       const atk = e.players.find((p) => p.idx === h.a);
@@ -165,7 +170,7 @@ const Library = (() => {
     }).join('');
     const evOpts = Object.keys(state.userdata.events || {}).concat([...new Set(state.rows.map((x) => x.event).filter(Boolean))]);
     d.innerHTML = `<button class="close" id="dClose" title="Close">✕</button>
-      <div class="vs">${who(me, r.isMe ? 'You' : null)}<div class="mid">${score}</div>${who(op, r.oppLabel)}</div>
+      <div class="vs">${who(me, r.isMe ? 'You' : null, r.meCtl)}<div class="mid">${score}</div>${who(op, r.oppLabel, r.oppCtl)}</div>
       <div class="actions">
         <button class="primary" id="dWatch">▶ Watch</button>
         <button class="btn" id="dDolphin" title="Open in Slippi Dolphin">🎮 Dolphin</button>
@@ -187,6 +192,8 @@ const Library = (() => {
       <input class="inp" id="dRound" placeholder="Round (e.g. Winners R2)" value="${esc(r.round)}" style="flex:1"></div>
       <datalist id="evList">${[...new Set(evOpts)].map((x) => `<option value="${esc(x)}">`).join('')}</datalist>
       <input class="inp" id="dOppTag" placeholder="Opponent's tag (optional override)" value="${esc(r.u.oppTag || '')}" style="width:100%;margin-bottom:8px">
+      ${op ? `<h3 style="margin-top:14px">Controllers</h3>
+      <div class="form ctl-form"><label>${r.isMe ? 'You' : esc(me.name || 'P' + me.port)}</label>${ctlSel(me, 'dCtlMe')}<label>${esc(r.oppLabel)}</label>${ctlSel(op, 'dCtlOpp')}</div>` : ''}
       <h3 style="margin-top:14px">Tags & notes</h3>
       <input class="inp" id="dTags" placeholder="Tags, comma separated (e.g. review, money match)" value="${esc(r.tags.join(', '))}" style="width:100%;margin-bottom:8px">
       <textarea class="notes" id="dNote" placeholder="Notes for this game…">${esc(r.u.note || '')}</textarea>`;
@@ -204,6 +211,10 @@ const Library = (() => {
       clearTimeout(save.t); save.t = setTimeout(() => { App.rebuildRows(); App.refreshFilterOptions(); }, 600);
     };
     ['dEvent', 'dRound', 'dOppTag', 'dTags'].forEach((id) => $('#' + id).addEventListener('change', save));
+    if (op) [['dCtlMe', me], ['dCtlOpp', op]].forEach(([id, p]) => $('#' + id).addEventListener('change', (ev) => {
+      const ctl = Object.assign({}, r.u.ctl); if (ev.target.value) ctl[p.idx] = ev.target.value; else delete ctl[p.idx];
+      App.setUd(e.path, { ctl: Object.keys(ctl).length ? ctl : null }); App.rebuildRows();
+    }));
     $('#dNote').addEventListener('input', () => { clearTimeout(save.n); save.n = setTimeout(() => App.setUd(e.path, { note: $('#dNote').value }), 500); });
     $$('[data-hw]', d).forEach((b) => b.onclick = () => { const h = e.highlights[+b.dataset.hw]; Viewer.open(e.path, h.f0 - 60); });
     $$('[data-hx]', d).forEach((b) => b.onclick = () => { const h = e.highlights[+b.dataset.hx]; Export.dialog({ clip: { row: r, start: h.f0 - 90, end: h.f1 + 60, label: `${h.dmg}% punish` } }); });
