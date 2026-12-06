@@ -20,7 +20,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP_NAME = "SlipVault"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 FROZEN = getattr(sys, "frozen", False)  # running as a PyInstaller-built SlipVault.exe
 HERE = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(HERE, "web")
@@ -423,7 +423,7 @@ class Jobs:
         for si, seg in enumerate(segs):
             if job["status"] == "cancelled":
                 return
-            job["message"] = f"Rendering {si + 1}/{len(segs)} in Dolphin…"
+            job["message"] = f"Rendering {si + 1}/{len(segs)} in Dolphinâ€¦"
             part = os.path.join(DATA, "render-tmp", f"{job['id']}_{si}.mp4")
             os.makedirs(os.path.dirname(part), exist_ok=True)
             self.render_segment(job, cfg, ffmpeg, seg, part, si, len(segs))
@@ -435,7 +435,7 @@ class Jobs:
         if len(parts) == 1:
             shutil.move(parts[0], dest)
         else:
-            job["message"] = "Joining clips…"
+            job["message"] = "Joining clipsâ€¦"
             lst = os.path.join(DATA, "render-tmp", f"{job['id']}_list.txt")
             with open(lst, "w", encoding="utf-8") as f:
                 for p in parts:
@@ -518,7 +518,7 @@ class Jobs:
         audios = [os.path.join(audio_dir, n) for n in ("dspdump.wav", "dtkdump.wav")]
         audios = [a for a in audios if os.path.exists(a) and os.path.getsize(a) > 1000]
         has_audio = bool(audios)
-        job["message"] = f"Encoding MP4 {si + 1}/{total}…"
+        job["message"] = f"Encoding MP4 {si + 1}/{total}â€¦"
         ffprobe = find_ffprobe(ffmpeg)
         cmd = [ffmpeg, "-y"]
         if len(vids) > 1:
@@ -576,7 +576,7 @@ ffmpeg_install = {"status": "idle", "progress": 0.0, "message": ""}
 
 def install_ffmpeg():
     st = ffmpeg_install
-    st.update(status="downloading", progress=0.0, message="Downloading ffmpeg…")
+    st.update(status="downloading", progress=0.0, message="Downloading ffmpegâ€¦")
     try:
         os.makedirs(TOOLS, exist_ok=True)
         zpath = os.path.join(TOOLS, "ffmpeg.zip")
@@ -592,7 +592,7 @@ def install_ffmpeg():
                 done += len(chunk)
                 if total:
                     st["progress"] = done / total
-        st.update(status="extracting", message="Extracting…")
+        st.update(status="extracting", message="Extractingâ€¦")
         with zipfile.ZipFile(zpath) as z:
             for name in z.namelist():
                 base = os.path.basename(name).lower()
@@ -603,6 +603,173 @@ def install_ffmpeg():
         st.update(status="done", progress=1.0, message="ffmpeg installed")
     except Exception as e:
         st.update(status="error", message=str(e))
+
+
+# ---------------------------------------------------------------- Melee ISO (3D viewer assets)
+# The 3D viewer reads character models and animations straight from the user's own disc image.
+# Plain .iso/.gcm only: a GameCube disc's file system table (FST) maps names to byte ranges.
+_iso_cache = {"key": None, "files": None, "info": None}
+ISO_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,40}$")
+
+
+def iso_index():
+    cfg = get_config()
+    path = cfg.get("isoPath") or ""
+    if not path or not os.path.isfile(path):
+        raise RuntimeError("No Melee ISO set. Choose it in Settings → Melee ISO.")
+    st = os.stat(path)
+    key = (path, st.st_size, st.st_mtime)
+    if _iso_cache["key"] == key:
+        return path, _iso_cache["files"], _iso_cache["info"]
+    with open(path, "rb") as f:
+        head = f.read(0x440)
+        game_id = head[0:6].decode("ascii", "replace")
+        if game_id[:3] != "GAL":
+            ext = os.path.splitext(path)[1].lower()
+            if ext in (".ciso", ".gcz", ".rvz", ".wia", ".nkit"):
+                raise RuntimeError(f"Compressed disc images ({ext}) aren't supported by the 3D viewer. Point Settings → Melee ISO at a plain .iso.")
+            raise RuntimeError("That file doesn't look like a Super Smash Bros. Melee disc image.")
+        rev = head[7]
+        dol_off, fst_off, fst_size = (int.from_bytes(head[o:o + 4], "big") for o in (0x420, 0x424, 0x428))
+        f.seek(fst_off)
+        fst = f.read(fst_size)
+        f.seek(dol_off)
+        dh = f.read(0x100)
+    n = int.from_bytes(fst[8:12], "big")
+    strings = fst[n * 12:]
+    files = {}
+
+    def name_at(o):
+        e = strings.index(b"\0", o)
+        return strings[o:e].decode("ascii", "replace")
+
+    # Walk the FST; only keep root-level files plus full paths for the rest.
+    dirs = [(0, n, "")]
+    i = 1
+    while i < n:
+        while dirs and i >= dirs[-1][1]:
+            dirs.pop()
+        e = fst[i * 12:i * 12 + 12]
+        is_dir = e[0] == 1
+        nm = name_at(int.from_bytes(e[1:4], "big"))
+        prefix = dirs[-1][2] if dirs else ""
+        if is_dir:
+            dirs.append((i, int.from_bytes(e[8:12], "big"), prefix + nm + "/"))
+        else:
+            files[prefix + nm] = (int.from_bytes(e[4:8], "big"), int.from_bytes(e[8:12], "big"))
+        i += 1
+    # main.dol: its size is the end of its furthest section
+    secs = [(int.from_bytes(dh[o * 4:o * 4 + 4], "big"), int.from_bytes(dh[0x90 + o * 4:0x94 + o * 4], "big")) for o in range(18)]
+    files["main.dol"] = (dol_off, max(a + b for a, b in secs if a))
+    info = {"gameId": game_id, "revision": rev, "files": len(files), "path": path}
+    _iso_cache.update(key=key, files=files, info=info)
+    return path, files, info
+
+
+def iso_read(name):
+    path, files, _ = iso_index()
+    if not ISO_NAME_RE.match(name) or name not in files:
+        raise FileNotFoundError(name)
+    off, size = files[name]
+    with open(path, "rb") as f:
+        f.seek(off)
+        return f.read(size)
+
+
+# ---------------------------------------------------------------- self-update
+UPDATE_REPO = "jimmydonkeykong/SlipVault"
+UPDATE_API = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
+update_state = {"status": "idle", "progress": 0.0, "message": "", "latest": None, "checked": 0}
+
+
+def version_tuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v or "")[:3]) or (0,)
+
+
+def check_update(force=False):
+    """Ask GitHub for the latest release. Cached for 10 minutes."""
+    st = update_state
+    if not force and st["latest"] and time.time() - st["checked"] < 600:
+        return st["latest"]
+    req = urllib.request.Request(UPDATE_API, headers={"User-Agent": "SlipVault/" + APP_VERSION, "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        rel = json.load(r)
+    tag = rel.get("tag_name") or ""
+    asset = next((a for a in rel.get("assets") or [] if a.get("name", "").lower().endswith(".exe")), None)
+    info = {
+        "current": APP_VERSION, "latest": tag.lstrip("vV"), "newer": version_tuple(tag) > version_tuple(APP_VERSION),
+        "name": rel.get("name") or tag, "notes": rel.get("body") or "", "published": rel.get("published_at"), "url": rel.get("html_url"),
+        "assetUrl": asset and asset.get("browser_download_url"), "assetSize": asset and asset.get("size"),
+        "canInstall": bool(FROZEN and asset),
+    }
+    st.update(latest=info, checked=time.time())
+    return info
+
+
+def update_paths():
+    exe = os.path.abspath(sys.executable)
+    return exe, os.path.join(os.path.dirname(exe), "SlipVault.update.exe")
+
+
+def download_update():
+    st = update_state
+    st.update(status="downloading", progress=0.0, message="Downloading updateâ€¦")
+    try:
+        info = check_update()
+        if not info.get("canInstall") or not info.get("newer"):
+            raise RuntimeError("No installable update available.")
+        _, new = update_paths()
+        req = urllib.request.Request(info["assetUrl"], headers={"User-Agent": "SlipVault/" + APP_VERSION})
+        with urllib.request.urlopen(req, timeout=60) as r, open(new, "wb") as f:
+            total = int(r.headers.get("Content-Length") or info.get("assetSize") or 0)
+            done = 0
+            while True:
+                chunk = r.read(1 << 16)
+                if not chunk:
+                    break
+                f.write(chunk)
+                done += len(chunk)
+                if total:
+                    st["progress"] = done / total
+        with open(new, "rb") as f:
+            magic = f.read(2)
+        size = os.path.getsize(new)
+        if magic != b"MZ" or (info.get("assetSize") and size != info["assetSize"]):
+            os.remove(new)
+            raise RuntimeError("The downloaded file is incomplete or isn't a Windows program.")
+        st.update(status="ready", progress=1.0, message=f"Version {info['latest']} is ready to install.")
+    except Exception as e:
+        st.update(status="error", message=str(e))
+
+
+def apply_update():
+    """Swap in the downloaded exe after this process exits, then relaunch. A tiny batch file does the swap
+    because Windows won't let a running exe be replaced; it retries until the old exe is unlocked."""
+    exe, new = update_paths()
+    if not os.path.exists(new):
+        raise RuntimeError("No downloaded update to install.")
+    script = os.path.join(tempfile.gettempdir(), f"slipvault-update-{uuid.uuid4().hex[:8]}.cmd")
+    with open(script, "w", encoding="mbcs" if os.name == "nt" else "utf-8") as f:
+        f.write(
+            "@echo off\r\n"
+            "set n=0\r\n"
+            ":retry\r\n"
+            f'move /y "{new}" "{exe}" >nul 2>&1 && goto launch\r\n'
+            "set /a n+=1\r\n"
+            "if %n% geq 60 goto launch\r\n"
+            "ping -n 2 127.0.0.1 >nul\r\n"
+            "goto retry\r\n"
+            ":launch\r\n"
+            f'start "" "{exe}"\r\n'
+            '(goto) 2>nul & del "%~f0"\r\n'
+        )
+    # The relaunched exe must start as a brand-new instance: without this, PyInstaller's onefile bootloader
+    # sees the variables it set for this process and tries to reuse our (soon deleted) unpack folder.
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("_PYI_", "_MEIPASS"))}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    DETACHED = 0x00000008
+    subprocess.Popen(["cmd", "/c", script], creationflags=NO_WINDOW | DETACHED, close_fds=True, cwd=os.path.dirname(exe), env=env)
+    threading.Thread(target=lambda: (time.sleep(0.5), os._exit(0)), daemon=True).start()
 
 
 # ---------------------------------------------------------------- dialogs
@@ -671,8 +838,12 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def body(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        return self.rfile.read(n) if n else b""
+        # Read once and cache: every POST body must be consumed, or its bytes would be parsed as the
+        # start of the next request on this keep-alive connection.
+        if getattr(self, "_body", None) is None:
+            n = int(self.headers.get("Content-Length") or 0)
+            self._body = self.rfile.read(n) if n else b""
+        return self._body
 
     def jbody(self):
         b = self.body()
@@ -725,6 +896,27 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, data, "application/octet-stream")
             if path == "/api/jobs":
                 return self.send(200, JOBS.list())
+            if path == "/api/update/check":
+                try:
+                    info = check_update(force=q.get("force", ["0"])[0] == "1")
+                except Exception as e:
+                    return self.send(502, {"error": f"Couldn't reach GitHub: {e}"})
+                return self.send(200, {**info, "state": update_state["status"], "frozen": FROZEN})
+            if path == "/api/iso/info":
+                try:
+                    _, _, info = iso_index()
+                    return self.send(200, {"ok": True, **info})
+                except Exception as e:
+                    return self.send(200, {"ok": False, "error": str(e)})
+            if path == "/api/iso/file":
+                name = q.get("name", [""])[0]
+                try:
+                    data = iso_read(name)
+                except FileNotFoundError:
+                    return self.send(404, {"error": f"{name} is not on the disc"})
+                return self.send(200, data, "application/octet-stream", {"Cache-Control": "private, max-age=3600"})
+            if path == "/api/update/status":
+                return self.send(200, {k: v for k, v in update_state.items() if k != "latest"})
             return self.send(404, {"error": "unknown"})
         except Exception as e:
             return self.send(500, {"error": str(e)})
@@ -733,6 +925,8 @@ class Handler(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         path = u.path
         q = urllib.parse.parse_qs(u.query)
+        self._body = None
+        self.body()
         if not self.authed():
             return self.send(403, {"error": "forbidden"})
         try:
@@ -832,6 +1026,15 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send(200, r.read())
                 except urllib.error.HTTPError as e:
                     return self.send(e.code, {"error": f"start.gg HTTP {e.code}: {e.read()[:300].decode(errors='replace')}"})
+            if path == "/api/update/download":
+                if update_state["status"] != "downloading":
+                    threading.Thread(target=download_update, daemon=True).start()
+                return self.send(200, {"ok": True})
+            if path == "/api/update/apply":
+                if JOBS.active():
+                    return self.send(409, {"error": "An export is still running. Wait for it to finish (or cancel it), then install."})
+                apply_update()
+                return self.send(200, {"ok": True})
             if path == "/api/quit":
                 threading.Thread(target=lambda: (time.sleep(0.3), os._exit(0)), daemon=True).start()
                 return self.send(200, {"ok": True})

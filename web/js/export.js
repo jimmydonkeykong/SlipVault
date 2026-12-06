@@ -35,8 +35,8 @@ const Export = (() => {
       <label class="opt"><input type="radio" name="xm" value="dolphin" ${lastMethod === 'dolphin' ? 'checked' : ''}><div><b>Real gameplay</b> — Slippi Dolphin + ffmpeg
         <small>Renders the actual game with sound, exactly like watching in Dolphin. A Dolphin window opens while it records. Runs in the background queue.</small>
         ${issues.length ? `<small class="bad">Needs setup: ${issues.map(esc).join(', ')}. <a href="#" id="xFix">Open Settings</a></small>` : '<small class="ok">Ready ✓</small>'}</div></label>
-      <label class="opt"><input type="radio" name="xm" value="quick" ${lastMethod === 'quick' ? 'checked' : ''}><div><b>Quick render</b> — SlipVault 2D view
-        <small>Records the built-in viewer (with HUD and controller inputs) in real time. No Melee ISO needed, no audio. Keep the window visible while it records.</small></div></label>
+      <label class="opt"><input type="radio" name="xm" value="quick" ${lastMethod === 'quick' ? 'checked' : ''}><div><b>Quick render</b> — SlipVault viewer
+        <small>Records the built-in viewer (with HUD and controller inputs) in real time, using 3D models if they're turned on in the viewer. No audio. Keep the window visible while it records.</small></div></label>
       <div class="form" style="grid-template-columns:110px 1fr;margin-top:12px">
         <label>File name</label><div><input class="inp" id="xName" value="${esc(defName)}" ${multi ? 'disabled' : ''}>${multi ? '<div class="hint">Each game is named automatically (date, characters, opponent, stage).</div>' : ''}</div>
         ${multi ? `<label>Output</label><label class="chk" style="padding-top:6px"><input type="checkbox" id="xCombine" ${src.set ? 'checked' : ''}> Combine into one video${src.set ? ' (whole set)' : ''} <span class="faint">(Real gameplay only)</span></label>` : ''}
@@ -96,8 +96,16 @@ const Export = (() => {
     const an = SLP.analyze(game);
     const H = job.res, W = Math.round(H * 16 / 9);
     const canvas = document.createElement('canvas'); canvas.width = W; canvas.height = H;
-    const rd = new Viewer.Renderer(canvas, game, an, { inputs: job.inputs, follow: true, labels: false, watermark: true });
-    await new Promise((res) => setTimeout(res, 400)); // let stock icons load before recording
+    // quick renders follow the viewer's "3D models" setting
+    const mode3d = !!JSON.parse(localStorage.getItem('sv.viewerOpts') || '{}').mode3d && (await Viewer3D.available()).ok;
+    const rd = new Viewer.Renderer(canvas, game, an, { inputs: job.inputs, follow: true, labels: false, watermark: true, mode3d });
+    try {
+      if (mode3d && rd.enable3d(() => {})) { job.message = 'Loading 3D models…'; renderProgress(job); await rd.ready3d(30000); job.message = ''; }
+      await new Promise((res) => setTimeout(res, 400)); // let stock icons load before recording
+      await record(job, game, canvas, rd, H);
+    } finally { rd.disable3d(); }
+  }
+  async function record(job, game, canvas, rd, H) {
     // Chromium's MP4 recorder occasionally yields no data, so record MP4 and WebM side by side and keep whichever works.
     const mimes = [pickMime(), ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'].find((m) => MediaRecorder.isTypeSupported(m))].filter((m, i, a) => m && a.indexOf(m) === i);
     if (!mimes.length) throw new Error('This browser cannot record video');
@@ -169,7 +177,7 @@ const Export = (() => {
         <div class="row"><span>ffmpeg: ${ff ? '<span class="ok">found ✓</span>' : '<span class="bad">not installed</span> — needed for real-gameplay MP4s. Install it from Settings.'}</span>
         <span class="muted" style="margin-left:auto">Tip: select several games in the Library (Ctrl/Shift-click) to batch-export, or export a whole set from the Sets tab.</span></div></div>
       ${all.length ? all.map((j) => `<div class="job" data-job="${j.id}">
-        <div><b>${esc(j.title || j.name)}</b><div class="muted" style="font-size:12px;margin-top:3px">${j.kind === 'quick' ? 'Quick render (2D)' : 'Real gameplay (Dolphin)'}${j.segments && j.segments.length > 1 ? ' · ' + j.segments.length + ' games combined' : ''} · ${esc(j.message || '')}</div></div>
+        <div><b>${esc(j.title || j.name)}</b><div class="muted" style="font-size:12px;margin-top:3px">${j.kind === 'quick' ? 'Quick render' : 'Real gameplay (Dolphin)'}${j.segments && j.segments.length > 1 ? ' · ' + j.segments.length + ' games combined' : ''} · ${esc(j.message || '')}</div></div>
         <div><div class="prog"><i style="width:${(j.progress * 100).toFixed(1)}%"></i></div><div class="faint" style="font-size:11.5px;margin-top:4px">${Math.round(j.progress * 100)}%</div></div>
         <div class="row"><span class="status-pill ${j.status}">${j.status}</span>
           ${j.output ? `<button class="btn sm" data-reveal="${esc(j.output)}">Show</button>` : ''}

@@ -90,7 +90,17 @@ const Viewer = (() => {
         ctx.save(); ctx.strokeStyle = 'rgba(255,80,80,.25)'; ctx.setLineDash([6 * u, 6 * u]); ctx.lineWidth = 1.5 * u;
         ctx.strokeRect(X(st.blast[0]), Y(st.blast[2]), (st.blast[1] - st.blast[0]) * sc, (st.blast[2] - st.blast[3]) * sc); ctx.restore();
       }
-      this.drawStage(i, X, Y, sc, u);
+      // 3D models from the user's ISO (stage + fighters), composited under the 2D overlays
+      let anchors = null;
+      const s3 = this.opts.mode3d && this.s3d && !this.s3d.disposed && this.s3d.ready() ? this.s3d : null;
+      if (s3) {
+        if (!st.edge) this.drawStage(i, X, Y, sc, u);
+        try {
+          anchors = s3.render(i, { W, H, worldH, cam, sc, X, Y, plats: this.platsAt(i) }, (pf) => this.fighterFx(pf, i));
+          ctx.drawImage(s3.canvas, 0, 0);
+        } catch (e) { console.warn('3D render failed', e); anchors = null; this.drawStage(i, X, Y, sc, u); }
+      } else this.drawStage(i, X, Y, sc, u);
+      this.anchors = anchors;
       // items
       const items = this.g.items && this.g.items[i];
       if (items) for (const it of items) {
@@ -129,15 +139,7 @@ const Viewer = (() => {
         return;
       }
       const e = st.edge;
-      const shapes = {
-        bf: [[e, 0], [e - 4, -5], [e * 0.62, -16], [e * 0.38, -30], [e * 0.12, -38], [-e * 0.12, -38], [-e * 0.38, -30], [-e * 0.62, -16], [-e + 4, -5], [-e, 0]],
-        fd: [[e, 0], [e - 3, -6], [e * 0.72, -24], [e * 0.45, -52], [e * 0.2, -72], [-e * 0.2, -72], [-e * 0.45, -52], [-e * 0.72, -24], [-e + 3, -6], [-e, 0]],
-        ys: [[e, -3.5], [e - 3, -10], [e * 0.7, -30], [e * 0.35, -60], [-e * 0.35, -60], [-e * 0.7, -30], [-e + 3, -10], [-e, -3.5], [-39, 0], [39, 0]],
-        dl: [[e, 0], [e - 2, -8], [e * 0.85, -30], [e * 0.55, -70], [e * 0.25, -95], [-e * 0.25, -95], [-e * 0.55, -70], [-e * 0.85, -30], [-e + 2, -8], [-e, 0]],
-        ps: [[e, 0], [e, -6], [e * 0.85, -14], [e * 0.6, -34], [e * 0.3, -44], [-e * 0.3, -44], [-e * 0.6, -34], [-e * 0.85, -14], [-e, -6], [-e, 0]],
-        fod: [[e, 0], [e - 6, -4], [e * 0.75, -10], [e * 0.55, -14], [e * 0.45, -60], [-e * 0.45, -60], [-e * 0.55, -14], [-e * 0.75, -10], [-e + 6, -4], [-e, 0]],
-      };
-      const pts = shapes[st.under] || shapes.fd;
+      const pts = Renderer.stageUnder(st);
       const grad = ctx.createLinearGradient(0, Y(0), 0, Y(-90));
       grad.addColorStop(0, '#2b3446'); grad.addColorStop(1, '#10141d');
       ctx.fillStyle = grad; ctx.beginPath();
@@ -149,18 +151,41 @@ const Viewer = (() => {
       if (st.under === 'ys') { ctx.moveTo(X(-e), Y(-3.5)); ctx.lineTo(X(-39), Y(0)); ctx.lineTo(X(39), Y(0)); ctx.lineTo(X(e), Y(-3.5)); }
       else { ctx.moveTo(X(-e), Y(0)); ctx.lineTo(X(e), Y(0)); }
       ctx.stroke();
-      // platforms
+      for (const [x0, x1, y] of this.platsAt(i)) {
+        ctx.strokeStyle = '#a9c6ee'; ctx.lineWidth = Math.max(2, 3 * u); ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.moveTo(X(x0), Y(y)); ctx.lineTo(X(x1), Y(y)); ctx.stroke();
+        ctx.fillStyle = 'rgba(80,110,160,.25)'; ctx.fillRect(X(x0), Y(y), (x1 - x0) * sc, 3 * sc);
+      }
+    }
+    /** platforms at frame i (Fountain of Dreams platforms move) */
+    platsAt(i) {
+      const st = this.stage;
       let plats = st.plats || [];
       if (st.under === 'fod' && this.g.fod && this.g.fod.length) {
         const f = i - FO; const h = { L: 20, R: 28 };
         for (const ev of this.g.fod) { if (ev.frame > f) break; h[ev.platform === 0 ? 'R' : 'L'] = ev.height; }
         plats = plats.map((p) => p[3] ? [p[0], p[1], h[p[3]]] : p);
       }
-      for (const [x0, x1, y] of plats) {
-        ctx.strokeStyle = '#a9c6ee'; ctx.lineWidth = Math.max(2, 3 * u); ctx.lineCap = 'round';
-        ctx.beginPath(); ctx.moveTo(X(x0), Y(y)); ctx.lineTo(X(x1), Y(y)); ctx.stroke();
-        ctx.fillStyle = 'rgba(80,110,160,.25)'; ctx.fillRect(X(x0), Y(y), (x1 - x0) * sc, 3 * sc);
-      }
+      return plats;
+    }
+    /** the stage's underside, from the right ledge to the left one */
+    static stageUnder(st) {
+      const e = st.edge;
+      const shapes = {
+        bf: [[e, 0], [e - 4, -5], [e * 0.62, -16], [e * 0.38, -30], [e * 0.12, -38], [-e * 0.12, -38], [-e * 0.38, -30], [-e * 0.62, -16], [-e + 4, -5], [-e, 0]],
+        fd: [[e, 0], [e - 3, -6], [e * 0.72, -24], [e * 0.45, -52], [e * 0.2, -72], [-e * 0.2, -72], [-e * 0.45, -52], [-e * 0.72, -24], [-e + 3, -6], [-e, 0]],
+        ys: [[e, -3.5], [e - 3, -10], [e * 0.7, -30], [e * 0.35, -60], [-e * 0.35, -60], [-e * 0.7, -30], [-e + 3, -10], [-e, -3.5], [-39, 0], [39, 0]],
+        dl: [[e, 0], [e - 2, -8], [e * 0.85, -30], [e * 0.55, -70], [e * 0.25, -95], [-e * 0.25, -95], [-e * 0.55, -70], [-e * 0.85, -30], [-e + 2, -8], [-e, 0]],
+        ps: [[e, 0], [e, -6], [e * 0.85, -14], [e * 0.6, -34], [e * 0.3, -44], [-e * 0.3, -44], [-e * 0.6, -34], [-e * 0.85, -14], [-e, -6], [-e, 0]],
+        fod: [[e, 0], [e - 6, -4], [e * 0.75, -10], [e * 0.55, -14], [e * 0.45, -60], [-e * 0.45, -60], [-e * 0.55, -14], [-e * 0.75, -10], [-e + 6, -4], [-e, 0]],
+      };
+      return shapes[st.under] || shapes.fd;
+    }
+    /** closed stage outline polygon (top surface + underside), no repeated points */
+    static stageOutline(st) {
+      const e = st.edge, pts = Renderer.stageUnder(st);
+      if (st.under === 'ys') return [[-e, -3.5], [-39, 0], [39, 0], ...pts.slice(0, 8)];
+      return pts.slice(); // right ledge → underside → left ledge; closing edge is the top surface
     }
     // ---- hit/hitstun/hitlag helpers
     static st(pf, i) {
@@ -186,6 +211,35 @@ const Viewer = (() => {
       }
       this.hits.sort((a, b) => a.fi - b.fi);
     }
+    /** hitlag shake (defender only, like the game), hit flash, hitstun glow, invulnerability; used by the 2D figures and the 3D models */
+    fighterFx(pf, i) {
+      const s = Renderer.st(pf, i), a = pf.action[i], u = this.c.height / 720, fx = this.opts.hitfx !== false;
+      let shake = null, flash = 0, glow = null, outline = null, alpha = 1, rim = null;
+      if (s.hitlag && s.defender && fx) { const k = i * 12.9898; shake = [(Math.sin(k) * 43758.5453 % 1) * 1.1, (Math.cos(k) * 24634.6345 % 1) * .7]; }
+      if (s.hitlag && fx) {
+        const start = this.runStart(pf, i, (j) => Renderer.st(pf, j).hitlag, 30);
+        flash = Math.max(0, .75 - (i - start) * .15) * (s.defender ? 1 : .5);
+      }
+      if (s.hitstun) { glow = { color: '#ff3b3b', blur: 7 * u }; outline = '#ff4a4a'; rim = [1, 0.2, 0.2, 1.1]; }
+      if (s.inv) { if ((i >> 2) % 2 === 0) { outline = '#ffffff'; glow = { color: '#ffffff', blur: 10 * u }; rim = [1, 1, 1, 1.2]; } }
+      if (s.intang || a === 236 || a === 233 || a === 234 || a === 235) { alpha = s.intang ? .55 : alpha; if (s.intang) { outline = '#9ad0ff'; rim = [0.6, 0.82, 1, 1]; } }
+      return { shake, flash, glow, outline, alpha, rim };
+    }
+    /** start loading the 3D models (no-op if already loading); redraw() is called as models arrive */
+    enable3d(redraw) {
+      if (this.s3d && !this.s3d.disposed) return this.s3d;
+      try { this.s3d = new Viewer3D.Scene(this); } catch (e) { this.s3dError = e.message; return null; }
+      this.s3d.onReady = redraw;
+      return this.s3d;
+    }
+    disable3d() { if (this.s3d) { this.s3d.dispose(); this.s3d = null; } }
+    /** resolves once every model this replay needs has loaded (or failed) */
+    async ready3d(timeoutMs) {
+      const s = this.s3d; if (!s) return false;
+      const t0 = performance.now();
+      while (s.loading.size && performance.now() - t0 < (timeoutMs || 30000)) await Promise.race([...s.loading.values(), new Promise((r) => setTimeout(r, 200))]).catch(() => {});
+      return s.ready();
+    }
     drawFighter(pf, pl, i, X, Y, sc, u, isFollower) {
       if (!pf || !pf.present[i]) return;
       const a = pf.action[i];
@@ -195,23 +249,19 @@ const Viewer = (() => {
       const cdef = Melee.CHARACTERS[charId] || { h: 15 };
       const s = Renderer.st(pf, i);
       const fx = this.opts.hitfx !== false;
+      const an3 = this.anchors && this.anchors.get(pf);
       // revival platform + ground shadow
       if (a === 12 || a === 13) { ctx.fillStyle = 'rgba(230,240,255,.7)'; ctx.fillRect(X(pf.x[i]) - 10 * sc, Y(pf.y[i]), 20 * sc, 2 * sc); }
-      if (!pf.airborne[i]) {
+      if (!pf.airborne[i] && !an3) {
         ctx.fillStyle = 'rgba(0,0,0,.35)'; ctx.beginPath(); ctx.ellipse(X(pf.x[i]), Y(pf.y[i]) + 1 * sc, cdef.h * .3 * sc, 1.3 * sc, 0, 0, Math.PI * 2); ctx.fill();
         ctx.strokeStyle = port; ctx.globalAlpha = .55; ctx.lineWidth = Math.max(1.5, 2 * u); ctx.stroke(); ctx.globalAlpha = 1;
       }
-      // hitlag shake (defender only, like the game), hit flash, hitstun glow, invulnerability
-      let shake = null, flash = 0, glow = null, outline = null, alpha = 1;
-      if (s.hitlag && s.defender && fx) { const k = i * 12.9898; shake = [(Math.sin(k) * 43758.5453 % 1) * 1.1, (Math.cos(k) * 24634.6345 % 1) * .7]; }
-      if (s.hitlag && fx) {
-        const start = this.runStart(pf, i, (j) => Renderer.st(pf, j).hitlag, 30);
-        flash = Math.max(0, .75 - (i - start) * .15) * (s.defender ? 1 : .5);
+      let fig;
+      if (an3) fig = { chest: an3.chest, hip: an3.hip, headTop: an3.headTop };
+      else {
+        const { shake, flash, glow, outline, alpha } = this.fighterFx(pf, i);
+        fig = Fighters.draw(ctx, { pf, i, X, Y, sc, u, h: cdef.h || 15, charId, costume: pl.costume, follower: isFollower, shake, flash, glow, outline, alpha, trails: fx });
       }
-      if (s.hitstun) { glow = { color: '#ff3b3b', blur: 7 * u }; outline = '#ff4a4a'; }
-      if (s.inv) { if ((i >> 2) % 2 === 0) { outline = '#ffffff'; glow = { color: '#ffffff', blur: 10 * u }; } }
-      if (s.intang || a === 236 || a === 233 || a === 234 || a === 235) { alpha = s.intang ? .55 : alpha; if (s.intang) outline = '#9ad0ff'; }
-      const fig = Fighters.draw(ctx, { pf, i, X, Y, sc, u, h: cdef.h || 15, charId, costume: pl.costume, follower: isFollower, shake, flash, glow, outline, alpha, trails: fx });
       // shield bubble
       if (Melee.A.isShielding(a)) {
         const sr = (4 + 9 * Math.max(0, pf.shield[i]) / 60) * sc;
@@ -557,7 +607,36 @@ const Viewer = (() => {
     });
     requestAnimationFrame(loop);
   }
-  function saveOpts() { localStorage.setItem('sv.viewerOpts', JSON.stringify(opts)); if (V.r) { Object.assign(V.r.opts, opts); V.r.updateCamera(V.fi, true); draw(); } }
+  function saveOpts() {
+    localStorage.setItem('sv.viewerOpts', JSON.stringify(opts));
+    if (V.r) { Object.assign(V.r.opts, opts); sync3d(); V.r.updateCamera(V.fi, true); draw(); }
+  }
+  // ---- 3D models (from the user's Melee ISO)
+  async function sync3d() {
+    const box = $('#v3dStatus');
+    const say = (html, cls) => { if (box) { box.innerHTML = html; box.className = 'v3d-status ' + (cls || ''); } };
+    if (!opts.mode3d) { if (V.r) V.r.disable3d(); say(''); return; }
+    const info = await Viewer3D.available(true);
+    if (!opts.mode3d) return;
+    if (!info.ok) {
+      if (V.r) V.r.disable3d();
+      say(`${esc(info.error || 'No Melee ISO set.')} <a href="#" id="v3dSet">Set the ISO in Settings</a>`, 'bad');
+      const a = $('#v3dSet'); if (a) a.onclick = (ev) => { ev.preventDefault(); App.show('settings'); };
+      return;
+    }
+    if (!V.r) return;
+    const r = V.r;
+    const s = r.enable3d(() => { if (V.r === r && !V.playing) draw(); upd(); });
+    if (!s) { say(esc(r.s3dError || '3D is not available here'), 'bad'); return; }
+    const upd = () => {
+      if (V.r !== r || !r.s3d) return;
+      if (r.s3d.loading.size) say('Loading models from your ISO…');
+      else if (r.s3d.failed.size && !r.s3d.ready()) say('Couldn\'t load the models: ' + esc(r.s3d.error || 'unknown error'), 'bad');
+      else if (r.s3d.failed.size) say('Some models are missing: ' + esc(r.s3d.error || ''), 'bad');
+      else say('Models from ' + esc(info.gameId) + ' rev ' + info.revision, 'faint');
+    };
+    upd();
+  }
 
   function resize() {
     const c = $('#vCanvas'); if (!c) return;
@@ -582,6 +661,7 @@ const Viewer = (() => {
       const game = SLP.parse(buf, { items: true });
       const an = SLP.analyze(game);
       Object.assign(V, { game, an, path, inF: null, outF: null });
+      if (V.r) V.r.disable3d();
       V.r = new Renderer($('#vCanvas'), game, an, opts);
       V.fi = Math.max(0, Math.min(game.frameCount - 1, frame != null ? frame + FO : FO - 40));
       $('#vEmpty').classList.add('hidden');
@@ -663,6 +743,8 @@ const Viewer = (() => {
       <div class="row" style="margin-bottom:8px">${pls.map((pl) => `${charBadge(pl.charId, false, pl.costume)} <b style="font-size:12.5px">${esc(name(pl))}</b>`).join(' <span class="muted">vs</span> ')}</div>
       <div class="muted" style="font-size:12px;margin-bottom:12px">${esc(Melee.stageName(g.settings.stageId))} · ${row ? App.fmtDateTime(row.start) : ''} · ${App.fmtDur(g.frameCount)}</div>
       <div class="vopts">
+        <label class="chk" title="Real character models and animations, read from your own Melee ISO"><input type="checkbox" data-opt="mode3d" ${opts.mode3d ? 'checked' : ''}> 3D models (from your ISO)</label>
+        <div id="v3dStatus" class="v3d-status"></div>
         ${[['inputs', 'Inputs'], ['labels', 'Action names'], ['follow', 'Follow camera'], ['hitfx', 'Hit effects'], ['meters', 'Hitstun/hitlag meters'], ['traj', 'Knockback & SDI'], ['frameInfo', 'Frame data']]
           .map(([k, l]) => `<label class="chk"><input type="checkbox" data-opt="${k}" ${opts[k] ? 'checked' : ''}> ${l}</label>`).join('')}
       </div>
@@ -676,6 +758,7 @@ const Viewer = (() => {
       <div class="muted" style="font-size:12px;line-height:1.9"><span class="kbd">Space</span> play/pause · <span class="kbd">←</span><span class="kbd">→</span> frame step · <span class="kbd">Shift</span>+arrows ±5s · <span class="kbd">J</span><span class="kbd">L</span> ±10s · <span class="kbd">[</span><span class="kbd">]</span> speed · <span class="kbd">I</span><span class="kbd">O</span> clip in/out · <span class="kbd">F</span> camera</div>`;
     $$('#vSide [data-opt]').forEach((el) => el.onchange = () => { opts[el.dataset.opt] = el.checked; saveOpts(); renderFrameInfo(true); });
     renderFrameInfo(true);
+    sync3d();
     $$('#vPuns .pun').forEach((el) => el.onclick = () => { seek(+el.dataset.f + FO - 45, true); play(); });
     V.punList = conv;
   }
@@ -730,5 +813,5 @@ const Viewer = (() => {
   }
 
   App.on((ev) => { if (ev === 'ready') mount(); if (ev === 'view' && state.view === 'viewer') setTimeout(resize, 0); });
-  return { open, Renderer };
+  return { open, Renderer, get current() { return V.r; } };
 })();

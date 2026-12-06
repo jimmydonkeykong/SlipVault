@@ -50,6 +50,8 @@ const Settings = (() => {
       <div class="section-title">start.gg</div>
       <label>API token</label><div><div class="pathrow"><input class="inp" id="sgToken" type="password" value="${esc(c.startggToken || '')}" placeholder="Paste a token from start.gg → Developer Settings"><button class="btn" id="sgGo">Open start.gg tab</button></div></div>
 
+      ${Updater.settingsHtml()}
+
       <div class="section-title">About</div>
       <label>SlipVault</label><div class="muted">Version ${esc(s.version || '')} · data stored in <a href="#" id="openData">${esc(s.dataDir || '')}</a><br>
         ${state.index.size.toLocaleString()} replays indexed. Parses .slp files per the Project Slippi spec. Not affiliated with Project Slippi or Nintendo.</div>
@@ -79,6 +81,7 @@ const Settings = (() => {
     $('#sgToken').onchange = () => save({ startggToken: $('#sgToken').value.trim() });
     $('#sgGo').onclick = () => App.show('startgg');
     $('#openData').onclick = (e) => { e.preventDefault(); App.api('/api/reveal', { body: { path: s.dataDir } }); };
+    Updater.bindSettings(root);
     const gf = $('#getFF');
     if (gf) {
       gf.onclick = async () => { await App.api('/api/ffmpeg/install', { body: {} }); watchFF(); };

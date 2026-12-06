@@ -34,9 +34,11 @@ The exe is a PyInstaller bundle. It unpacks itself to a temp folder on each laun
   - *Knockback & SDI*: knockback vector with launch angle and speed, the launch path (where they went and where they're going), and SDI inputs drawn as arrows during hitlag.
   - *Hit effects*: hit sparks sized by damage, shield-hit sparks, and floating damage numbers.
   - *Frame data panel*: live action state, frame counter, hitstun/hitlag, invincibility, L-cancel, jumps, position, self-induced speed and knockback for each player.
+  - *3D models*: turn on "3D models (from your ISO)" and the viewer draws the real character models, textures, costumes and animations, read from your own Melee ISO (set in Settings; a plain NTSC 1.02 `.iso`/`.gcm`, not compressed). No Dolphin needed: SlipVault parses Melee's HSD model and animation formats itself (skeletons, envelope skinning, keyframed animation, GX textures, model-part swaps from the move scripts), following the [Melee decompilation](https://github.com/doldecomp/melee). The HUD, meters and hit effects stay on top. Stages are still simplified shapes.
 - **MP4 export**:
   - *Real gameplay*: renders through Slippi's playback Dolphin with frame and audio dumping, then encodes with ffmpeg (H.264 + AAC, sound effects and music mixed). Runs as a background queue, supports clips, and can combine whole sets into one video.
-  - *Quick render*: records the built-in 2D viewer (with inputs) to MP4. No ISO needed.
+  - *Quick render*: records the built-in viewer (with inputs, and in 3D if it's on) to MP4.
+- **Updates**: SlipVault checks GitHub Releases for new versions (at most every 6 hours; turn it off in Settings). "Install and restart" downloads the new exe, swaps it in and relaunches.
 - **Open in Dolphin**: watch any game, set or moment in Slippi Dolphin.
 - **start.gg**: paste an API token and SlipVault pulls your Melee sets, matches them to local replays by time and opponent, and tags them with the tournament, round and opponent name.
 
@@ -60,5 +62,8 @@ web/style.css        styles
 web/js/melee.js      characters, stages, moves, action states
 web/js/slp.js        .slp parser and stats engine (per the Slippi replay spec)
 web/js/indexer.js    Web Worker that indexes replays
+web/js/hsd.js        Melee .dat (HSD) model, texture and animation parsers, main.dol tables
+web/js/viewer3d.js   WebGL2 renderer for the 3D models
+web/js/updater.js    update checks and self-update
 web/js/*.js          views: library, stats, viewer, export, start.gg, settings
 ```
