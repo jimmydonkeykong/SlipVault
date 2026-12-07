@@ -644,5 +644,128 @@ const HSD = (() => {
     return hidden;
   }
 
-  return { Archive, Dol, M, JOBJ, POBJ, loadModel, loadFigatree, loadFighterData, restPose, worldMatrices, pobjMatrices, applyFigatree, evalTrack, hiddenDObjs, partSelection, decodeTexture };
+  // ---------------------------------------------------------------- AnimJoint / MatAnimJoint (stages)
+  // aobj.c / fobj.c: an AObjDesc holds flags, an end frame and a list of FObjDescs (one keyframe track each)
+  const AOBJ_LOOP = 1 << 29;
+  function loadAObj(ar, off) {
+    if (off == null) return null;
+    const tracks = [];
+    for (let f = ar.ptr(off + 8); f != null; f = ar.ptr(f)) {
+      const len = ar.u32(f + 4), ad = ar.ptr(f + 0x10);
+      tracks.push({ length: len, start: ar.f32(f + 8), type: ar.u8(f + 0xc), fv: ar.u8(f + 0xd), fs: ar.u8(f + 0xe),
+        data: ad == null ? new Uint8Array(0) : ar.bytes.subarray(0x20 + ad, 0x20 + ad + len) });
+    }
+    return tracks.length ? { flags: ar.u32(off), end: ar.f32(off + 4), tracks } : null;
+  }
+  const aobjFrame = (ao, frame, loop) => (ao.end > 0 ? ((ao.flags & AOBJ_LOOP) || loop ? frame % ao.end : Math.min(frame, ao.end)) : frame);
+  /** walk an anim tree (child +0, next +4) in step with the joint tree */
+  function walkJoints(ar, off, model, fn) {
+    const visit = (a, j) => {
+      fn(a, j);
+      let c = ar.ptr(a);
+      for (const ch of j.children) { if (c == null) break; visit(c, ch); c = ar.ptr(c + 4); }
+    };
+    if (off != null && model.joints.length) visit(off, model.joints[0]);
+  }
+  /** HSD_AnimJoint: per joint, an AObj with rotation/translation/scale tracks */
+  function loadAnimJoint(ar, off, model) {
+    const joints = new Array(model.joints.length).fill(null);
+    let end = 0;
+    walkJoints(ar, off, model, (a, j) => { const ao = loadAObj(ar, ar.ptr(a + 8)); if (ao) { joints[j.index] = ao; end = Math.max(end, ao.end); } });
+    return { joints, end };
+  }
+  function applyAnimJoint(aj, pose, frame, loop) {
+    for (let k = 0; k < aj.joints.length; k++) {
+      const ao = aj.joints[k]; if (!ao || !pose[k]) continue;
+      const f = aobjFrame(ao, frame, loop);
+      for (const tr of ao.tracks) {
+        const ch = CH[tr.type]; if (!ch) continue;
+        const v = evalTrack(tr, f);
+        if (v != null && isFinite(v)) pose[k][ch[0]][ch[1]] = v;
+      }
+    }
+    return pose;
+  }
+  /** HSD_MatAnimJoint: per DObj, material colour/alpha tracks and texture animations (UV scroll, image swaps) */
+  function loadMatAnimJoint(ar, off, model) {
+    const byDObj = new Map(), images = new Map();
+    const image = (imgOff, tlOff) => {
+      const key = imgOff + ':' + tlOff;
+      if (!images.has(key)) {
+        const w = ar.u16(imgOff + 4), h = ar.u16(imgOff + 6), fmt = ar.u32(imgOff + 8), data = ar.ptr(imgOff);
+        let tlut = null;
+        if (tlOff != null) {
+          const lp = ar.ptr(tlOff), n = ar.u16(tlOff + 0xc), arr = new Uint16Array(n);
+          for (let k = 0; k < n; k++) arr[k] = ar.u16(lp + k * 2);
+          tlut = { fmt: ar.u32(tlOff + 4), n, data: arr };
+        }
+        images.set(key, { w, h, fmt, key: 'ma' + key, rgba: data == null ? new Uint8Array(w * h * 4) : decodeTexture(ar.bytes.subarray(0x20 + data), w, h, fmt, tlut) });
+      }
+      return images.get(key);
+    };
+    walkJoints(ar, off, model, (a, j) => {
+      let m = ar.ptr(a + 8);
+      for (const d of j.dobjs) {
+        if (m == null) break;
+        const mat = loadAObj(ar, ar.ptr(m + 4)), tex = [];
+        for (let t = ar.ptr(m + 8); t != null; t = ar.ptr(t)) {
+          const ao = loadAObj(ar, ar.ptr(t + 8)); if (!ao) continue;
+          const it = ar.ptr(t + 0xc), tt = ar.ptr(t + 0x10), ni = ar.u16(t + 0x14), nt = ar.u16(t + 0x16);
+          const imgs = [];
+          for (let k = 0; k < ni && it != null; k++) { const io = ar.ptr(it + k * 4); imgs.push(io == null ? null : { off: io, tl: tt != null && k < nt ? ar.ptr(tt + k * 4) : null }); }
+          tex.push({ id: ar.u32(t + 4), ao, imgs, image: (k) => (imgs[k] ? image(imgs[k].off, imgs[k].tl) : null) });
+        }
+        if (mat || tex.length) byDObj.set(d.index, { mat, tex });
+        m = ar.ptr(m);
+      }
+    });
+    return byDObj;
+  }
+  /** material/texture state for a DObj at `frame`: {alpha, diffuse, tex: {id: {trans, scale, img}}} */
+  function matAnimState(ma, frame) {
+    const st = { alpha: null, diffuse: null, tex: {} };
+    if (ma.mat) {
+      const f = aobjFrame(ma.mat, frame, true);
+      for (const tr of ma.mat.tracks) {
+        const v = evalTrack(tr, f); if (v == null || !isFinite(v)) continue;
+        if (tr.type === 10) st.alpha = v;
+        else if (tr.type >= 4 && tr.type <= 6) { st.diffuse = st.diffuse || [null, null, null]; st.diffuse[tr.type - 4] = v; }
+      }
+    }
+    for (const t of ma.tex) {
+      const f = aobjFrame(t.ao, frame, true), s = { trans: [null, null], scale: [null, null], img: null };
+      for (const tr of t.ao.tracks) {
+        const v = evalTrack(tr, f); if (v == null || !isFinite(v)) continue;
+        if (tr.type === 1) s.img = t.image(Math.max(0, Math.round(v)));
+        else if (tr.type === 2 || tr.type === 3) s.trans[tr.type - 2] = v;
+        else if (tr.type === 4 || tr.type === 5) s.scale[tr.type - 4] = v;
+      }
+      st.tex[t.id] = s;
+    }
+    return st;
+  }
+
+  // ---------------------------------------------------------------- stages (Gr*.dat → map_head)
+  /** a stage file's model groups: each a joint tree with its animations (ground.c / grdisplay.c) */
+  function loadStage(ar) {
+    const head = ar.roots.map_head;
+    if (head == null) throw new Error('no map_head in the stage file');
+    const list = ar.ptr(head + 8), n = ar.u32(head + 12), groups = [];
+    for (let k = 0; k < n; k++) {
+      const o = list + k * 0x34, root = ar.ptr(o);
+      if (root == null) { groups.push(null); continue; }
+      const model = loadModel(ar, root);
+      const ptrs = (p) => { const out = []; if (p != null) for (let q = 0; ar.ptr(p + q * 4) != null; q++) out.push(ar.ptr(p + q * 4)); return out; };
+      const anims = ptrs(ar.ptr(o + 4)), mats = ptrs(ar.ptr(o + 8));
+      groups.push({
+        index: k, model,
+        anim: (i) => (anims[i] != null ? loadAnimJoint(ar, anims[i], model) : null), nAnims: anims.length,
+        matAnim: (i) => (mats[i] != null ? loadMatAnimJoint(ar, mats[i], model) : null), nMatAnims: mats.length,
+      });
+    }
+    return groups;
+  }
+
+  return { Archive, Dol, M, JOBJ, POBJ, loadModel, loadFigatree, loadFighterData, restPose, worldMatrices, pobjMatrices, applyFigatree, evalTrack, hiddenDObjs, partSelection, decodeTexture,
+    loadAnimJoint, applyAnimJoint, loadMatAnimJoint, matAnimState, loadStage };
 })();

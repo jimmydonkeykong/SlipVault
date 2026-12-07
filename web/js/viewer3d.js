@@ -47,6 +47,30 @@ const Viewer3D = (() => {
     }
     return charCache.get(key);
   }
+  // stage files on the disc, by the replay's stage id
+  const STAGE_FILES = { 2: 'GrIz.dat', 3: 'GrPs.dat', 8: 'GrSt.dat', 28: 'GrOp.dat', 31: 'GrNBa.dat', 32: 'GrNLa.dat' };
+  const stageCache = new Map();
+  function loadStage(stageId) {
+    const name = STAGE_FILES[stageId];
+    if (!name) return Promise.reject(new Error('no stage model for stage ' + stageId));
+    if (!stageCache.has(name)) {
+      const p = file(name).then((b) => {
+        const ar = new HSD.Archive(b);
+        // grGroundParam's first value scales the whole stage model (Battlefield 0.8, Yoshi's Story 0.7, …)
+        const gp = ar.roots.grGroundParam, scale = gp != null && ar.f32(gp) > 0.05 ? ar.f32(gp) : 1;
+        const groups = HSD.loadStage(ar).map((g) => {
+          if (!g || !g.model.dobjs.some((d) => d.pobjs.some((p) => p.geo && p.geo.count))) return g && { ...g, empty: true };
+          // parts that ride along a path (Yoshi's Story's cloud) are left out
+          if (g.model.joints.some((j) => j.flags & HSD.JOBJ.SPLINE)) return { ...g, empty: true };
+          return { ...g, aj: g.anim(0), ma: g.matAnim(0), rest: HSD.restPose(g.model) };
+        });
+        return { name, stageId, groups, scale };
+      });
+      p.catch(() => stageCache.delete(name));
+      stageCache.set(name, p);
+    }
+    return stageCache.get(name);
+  }
   function figatree(ch, animId) {
     if (ch.anims.has(animId)) return ch.anims.get(animId);
     let ft = null;
@@ -242,6 +266,7 @@ const Viewer3D = (() => {
         const coordMode = t.flags & 15;
         const sx = Math.abs(t.scale[0]) < 1e-9 ? 0 : (t.repS || 1) / t.scale[0], sy = Math.abs(t.scale[1]) < 1e-9 ? 0 : (t.repT || 1) / t.scale[1];
         return {
+          id: t.id, tobj: t, key,
           tx: texCache.get(key), src: coordMode === 1 ? 2 : (t.src === 5 ? 1 : 0),
           cop: (t.flags >> 16) & 15, aop: (t.flags >> 20) & 15, light: (t.flags >> 4) & 31, blend: t.blending,
           xf: [sx, sy, -t.trans[0] * sx, -t.trans[1] * sy],
@@ -285,7 +310,8 @@ const Viewer3D = (() => {
       gl.uniform1f(U.uFlash, fx.flash || 0); gl.uniform4fv(U.uRim, fx.rim || [0, 0, 0, 0]); gl.uniform4fv(U.uTint, fx.tint || [0, 0, 0, 0]); gl.uniform1f(U.uAlphaMul, fx.alpha == null ? 1 : fx.alpha);
       for (const m of this.meshes) {
         if (this.hidden && this.hidden.has(m.d.index)) continue;
-        const mt = m.mat;
+        const mt = this.matFx ? this.matFx(m) || m.mat : m.mat;
+        if (mt.alphaMul === 0) continue;
         if ((pass === 'xlu') !== (mt.xlu || (fx.alpha != null && fx.alpha < 1))) continue;
         sc.setMaterial(mt);
         if (m.cull) { gl.enable(gl.CULL_FACE); gl.cullFace(m.cull === 'back' ? gl.BACK : gl.FRONT); } else gl.disable(gl.CULL_FACE);
@@ -294,6 +320,64 @@ const Viewer3D = (() => {
       gl.disable(gl.CULL_FACE);
     }
     dispose() { const gl = this.gl; gl.deleteBuffer(this.dbuf); gl.deleteBuffer(this.sbuf); gl.deleteVertexArray(this.vao); }
+  }
+
+  // ---------------------------------------------------------------- animated models that aren't fighters (stage parts, items)
+  function glTexture(gl, texCache, image, wrapS, wrapT) {
+    if (!image.uid) image.uid = ++texUid;
+    const key = image.uid + ':' + wrapS + ':' + wrapT;
+    if (!texCache.has(key)) {
+      const tx = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tx);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, image.w, image.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, image.rgba);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, WRAP(gl, wrapS)); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, WRAP(gl, wrapT));
+      texCache.set(key, tx);
+    }
+    return texCache.get(key);
+  }
+  /** one model with an AnimJoint and MatAnimJoint, posed at a frame (stage model groups, items) */
+  class AnimatedModel {
+    constructor(sc, model, rest, aj, ma) {
+      this.sc = sc; this.model = model; this.rest = rest; this.aj = aj; this.ma = ma;
+      this.gpu = new FighterGPU(sc.gl, { model, rest }, sc.texCache);
+      this.gpu.hidden = new Set(model.dobjs.filter((d) => d.owner.flags & HSD.JOBJ.HIDDEN).map((d) => d.index));
+      this.pose = newPose({ rest }); this.W = model.joints.map(() => new Float32Array(16));
+      this.states = new Map();
+      if (ma && ma.size) this.gpu.matFx = (m) => this.material(m);
+    }
+    /** pose at `frame`; root: optional matrix for the whole model (items); edit(pose): last changes before matrices */
+    update(frame, root, edit) {
+      copyPose(this.rest, this.pose);
+      if (this.aj) HSD.applyAnimJoint(this.aj, this.pose, frame, true);
+      if (edit) edit(this.pose, this.model);
+      HSD.worldMatrices(this.model, this.pose, root || null, this.W);
+      this.frame = frame; this.states.clear();
+      return this.gpu.skin(this.W);
+    }
+    material(m) {
+      const ma = this.ma.get(m.d.index); if (!ma) return null;
+      let s = this.states.get(m.d.index);
+      if (!s) { s = HSD.matAnimState(ma, this.frame); this.states.set(m.d.index, s); }
+      const base = m.mat, mt = Object.assign({}, base);
+      if (s.alpha != null || s.diffuse) {
+        const d = base.diffuse.slice();
+        if (s.diffuse) for (let k = 0; k < 3; k++) if (s.diffuse[k] != null) d[k] = s.diffuse[k];
+        if (s.alpha != null) { d[3] = Math.max(0, Math.min(1, s.alpha)); if (d[3] < 0.999) { mt.xlu = true; mt.opaque = 0; mt.aref = Math.max(mt.aref, 0.004); } if (d[3] <= 0.002) mt.alphaMul = 0; }
+        mt.diffuse = d;
+      }
+      mt.tex = base.tex.map((e) => {
+        const ts = s.tex[e.id]; if (!ts) return e;
+        const t = e.tobj;
+        const tr = [ts.trans[0] != null ? ts.trans[0] : t.trans[0], ts.trans[1] != null ? ts.trans[1] : t.trans[1]];
+        const scl = [ts.scale[0] != null ? ts.scale[0] : t.scale[0], ts.scale[1] != null ? ts.scale[1] : t.scale[1]];
+        const sx = Math.abs(scl[0]) < 1e-9 ? 0 : (t.repS || 1) / scl[0], sy = Math.abs(scl[1]) < 1e-9 ? 0 : (t.repT || 1) / scl[1];
+        return Object.assign({}, e, { xf: [sx, sy, -tr[0] * sx, -tr[1] * sy], tx: ts.img ? glTexture(this.sc.gl, this.sc.texCache, ts.img, t.wrapS, t.wrapT) : e.tx });
+      });
+      return mt;
+    }
+    draw(pass) { this.gpu.draw(this.sc, pass, {}); }
+    dispose() { this.gpu.dispose(); }
   }
 
   // ---------------------------------------------------------------- static geometry (stage, shadows)
@@ -392,6 +476,7 @@ const Viewer3D = (() => {
       this.texCache = new Map(); this.fighters = new Map(); this.loading = new Map(); this.failed = new Set();
       this.disc = new StaticMesh(gl, discMesh());
       this.buildStage();
+      this.loadRealStage();
       this.white = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, this.white); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
       this.status = 'loading';
       // load every character this game uses (leader + follower, plus transformations seen in the replay)
@@ -429,6 +514,35 @@ const Viewer3D = (() => {
       const out = stageMesh(outline.map(([x, y]) => [x, y]), 16, [...top, 1], [...bot, 1], [...lip, 1]);
       this.stageMeshes.push(new StaticMesh(gl, out));
       this.platCache = new Map();
+    }
+    /** the real stage from the disc; until it's in (or if it can't load) the simple shapes stand in */
+    loadRealStage() {
+      const id = this.g.settings.stageId;
+      const p = loadStage(id).then((st) => {
+        if (this.disposed) return;
+        this.stage3d = { st, parts: st.groups.filter((g) => g && !g.empty).map((g) => ({ g, m: new AnimatedModel(this, g.model, g.rest, g.aj, g.ma) })) };
+        this.loading.delete('stage');
+        if (this.onReady) this.onReady();
+      }).catch((e) => { this.loading.delete('stage'); if (STAGE_FILES[id]) console.warn('3D stage', e); });
+      this.loading.set('stage', p);
+    }
+    /** stage parts at frame i: animations run from the first frame of the replay */
+    drawRealStage(i, pass, plats) {
+      const st = this.stage3d.st, s = st.scale;
+      if (!this.stage3d.root) { const R = HSD.M.ident(); R[0] = R[5] = R[10] = s; this.stage3d.root = R; }
+      // Fountain of Dreams: the side platforms (group 2, joints 2 and 3; surface 1.5 above the joint) move to the heights the replay records
+      let edit = null;
+      if (st.stageId === 2 && plats) {
+        const left = plats.find((p) => p[1] <= 0), right = plats.find((p) => p[0] >= 0);
+        edit = (g) => (g.index !== 2 ? null : (pose) => {
+          if (left && pose[2]) pose[2].pos[1] = left[2] / s - 1.5;
+          if (right && pose[3]) pose[3].pos[1] = right[2] / s - 1.5;
+        });
+      }
+      for (const { g, m } of this.stage3d.parts) {
+        if (pass === 'opa') m.update(i, this.stage3d.root, edit && edit(g));
+        m.draw(pass);
+      }
     }
     platMesh(x0, x1) {
       const k = x0 + ':' + x1;
@@ -491,7 +605,7 @@ const Viewer3D = (() => {
     viewProj(view) {
       const { W, H, worldH, cam, sc } = view;
       const fov = 26 * Math.PI / 180, f = 1 / Math.tan(fov / 2), d = f * H / (2 * sc), aspect = W / H;
-      const near = Math.max(1, d * 0.1), far = d * 6;
+      const near = Math.max(1, d * 0.1), far = this.stage3d ? Math.max(d * 6, 80000) : d * 6; // stage backgrounds sit far back
       const P = new Float32Array(16);
       P[0] = f / aspect; P[5] = f; P[10] = (far + near) / (near - far); P[11] = -1; P[14] = (2 * far * near) / (near - far);
       P[9] = -(1 - worldH / H); // shift the principal point up so world y = cam.y lands at worldH/2, like the 2D camera
@@ -513,11 +627,17 @@ const Viewer3D = (() => {
       // stage
       const I = HSD.M.ident();
       gl.uniformMatrix4fv(U.uModel, false, I);
-      this.setMaterial(this.flatMaterial(1));
-      for (const m of this.stageMeshes) m.draw();
-      for (const [x0, x1, y] of (view.plats || [])) {
-        const M = HSD.M.ident(); M[13] = y; gl.uniformMatrix4fv(U.uModel, false, M);
-        this.platMesh(x0, x1).draw();
+      if (this.stage3d) {
+        this.drawRealStage(i, 'opa', view.plats);
+        gl.depthMask(false); this.drawRealStage(i, 'xlu', view.plats); gl.depthMask(true);
+        gl.uniform1f(U.uFlash, 0); gl.uniform4fv(U.uRim, [0, 0, 0, 0]); gl.uniform4fv(U.uTint, [0, 0, 0, 0]); gl.uniform1f(U.uAlphaMul, 1);
+      } else {
+        this.setMaterial(this.flatMaterial(1));
+        for (const m of this.stageMeshes) m.draw();
+        for (const [x0, x1, y] of (view.plats || [])) {
+          const M = HSD.M.ident(); M[13] = y; gl.uniformMatrix4fv(U.uModel, false, M);
+          this.platMesh(x0, x1).draw();
+        }
       }
       // fighters always read in front of the stage (like the 2D view): drop the stage's depth
       gl.clear(gl.DEPTH_BUFFER_BIT);
