@@ -48,7 +48,7 @@ const StartGG = (() => {
         if (tooOld || page >= s.pageInfo.totalPages) break;
       }
       const prev = state.userdata.startgg || {};
-      state.userdata.startgg = { lastSync: Date.now(), gamerTag: me.player.gamerTag, slug: me.slug, sets, replays: prev.replays || {} };
+      state.userdata.startgg = { lastSync: Date.now(), gamerTag: me.player.gamerTag, slug: me.slug, sets, replays: prev.replays || {}, lsExpected: prev.lsExpected || {} };
       App.saveUserdata();
       matches = autoMatch(sets);
       App.toast(`Downloaded ${sets.length} Melee sets from start.gg`);
@@ -59,39 +59,81 @@ const StartGG = (() => {
 
   // ---------- Lucky Stats: sets reported from a console USB drive link their replays from start.gg's VOD field
   function lsId(url) { const m = /luckystats\.gg\/set\/(\d+)/i.exec(url || ''); return m ? m[1] : ''; }
-  let pending = null; // { set, timer, t0, downloading }
+  // Several sets can wait at once: SlipVault reads each download's stage, ports and characters and gives it to
+  // the set (and game) it fits. "Get all" goes through the sets one by one, opening each page when the last is in.
+  const pending = new Map(); // start.gg set id -> { set, t0, downloading, found, expected }
+  let timer = null, queue = null; // queue: { left: [sets], done, total, current }
+  const toldUnmatched = new Set();
   const imported = (s) => {
     const r = ((state.userdata.startgg || {}).replays || {})[s.id];
     return r ? r.filter((p) => state.index.has(p)) : [];
   };
+  const missing = () => ((state.userdata.startgg || {}).sets || []).filter((s) => s.ls && !imported(s).length);
 
   async function getReplays(s) {
-    if (pending) stopWaiting();
     const folder = [s.tournament || s.event || 'start.gg', `${s.round || 'Set'} vs ${s.opp}`.slice(0, 90)].join('/');
-    try { await App.api('/api/ls/start', { body: { sgg: s.id, ls: s.ls, folder } }); }
-    catch (e) { App.toast(esc(e.message), true); return; }
-    pending = { set: s, t0: Date.now(), downloading: false };
-    pending.timer = setInterval(poll, 1500);
-    render();
-  }
-  function stopWaiting(cancel) {
-    if (!pending) return;
-    clearInterval(pending.timer);
-    if (cancel) App.api('/api/ls/cancel', { body: { sgg: pending.set.id } }).catch(() => {});
-    pending = null;
-  }
-  async function poll() {
-    if (!pending) return;
-    const s = pending.set;
-    if (Date.now() - pending.t0 > 15 * 60000) { stopWaiting(true); App.toast('Stopped waiting for the Lucky Stats download.', true); render(); return; }
     let r;
-    try { r = (await App.api('/api/ls/poll'))[s.id]; } catch (e) { return; }
-    if (!r || !pending || pending.set !== s) return;
-    if (r.status === 'waiting') { if (r.downloading !== pending.downloading) { pending.downloading = r.downloading; render(); } return; }
-    stopWaiting();
-    if (r.status === 'error') { App.toast('Lucky Stats import: ' + esc(r.error), true); render(); return; }
-    render('Indexing the downloaded replays…');
-    await finishImport(s, r);
+    try { r = await App.api('/api/ls/start', { body: { sgg: s.id, ls: s.ls, folder, after: s.startedAt || s.completedAt || s.tStart || null } }); }
+    catch (e) { App.toast(esc(e.message), true); return false; }
+    pending.set(String(s.id), { set: s, t0: Date.now(), downloading: false, found: r.found || 0, expected: r.expected, opened: r.opened });
+    if (!timer) timer = setInterval(poll, 1500);
+    render();
+    if (!r.opened) poll(); // everything was already in Downloads
+    return true;
+  }
+  function stopWaiting(id, cancel) {
+    pending.delete(String(id));
+    App.api('/api/ls/cancel', { body: { sgg: id } }).catch(() => {}); // also tells the server we have the result
+    if (!pending.size && timer) { clearInterval(timer); timer = null; }
+    if (cancel && queue && queue.current && String(queue.current.id) === String(id)) queue.current = null;
+  }
+  async function nextInQueue() {
+    if (!queue || pending.size) return;
+    while (queue.left.length) {
+      const s = queue.left.shift();
+      if (imported(s).length) { queue.done++; continue; }
+      queue.current = s;
+      if (await getReplays(s)) return;
+      queue.done++;
+    }
+    App.toast(`Done: replays for ${queue.got} of ${queue.total} sets imported`);
+    queue = null; render();
+  }
+  function getAll() {
+    const left = missing();
+    if (!left.length) return;
+    queue = { left, done: 0, got: 0, total: left.length, current: null };
+    nextInQueue();
+  }
+  let polling = false;
+  async function poll() {
+    if (!pending.size || polling) return;
+    polling = true;
+    let res;
+    try { res = await App.api('/api/ls/poll'); } catch (e) { polling = false; return; }
+    polling = false;
+    for (const u of res.unmatched || []) {
+      if (toldUnmatched.has(u.name)) continue;
+      toldUnmatched.add(u.name);
+      App.toast(`${esc(u.name)} ${esc(u.why)}, so it wasn't imported.`, true);
+    }
+    let changed = false;
+    for (const [id, w] of [...pending]) {
+      const r = (res.sets || {})[id];
+      if (!r) { stopWaiting(id); changed = true; continue; } // the backend restarted
+      if (r.status === 'waiting') {
+        if (Date.now() - w.t0 > 20 * 60000) { stopWaiting(id, true); App.toast(`Stopped waiting for ${esc(w.set.round)} vs ${esc(w.set.opp)}.`, true); changed = true; continue; }
+        if (r.downloading !== w.downloading || r.found !== w.found || r.expected !== w.expected) { Object.assign(w, { downloading: r.downloading, found: r.found, expected: r.expected }); changed = true; }
+        continue;
+      }
+      stopWaiting(id);
+      if (r.status === 'error') App.toast('Lucky Stats import: ' + esc(r.error), true);
+      else { render('Indexing the downloaded replays…'); await finishImport(w.set, r); }
+      if (queue) { queue.done++; if (r.status === 'done') queue.got++; queue.current = null; }
+      changed = true;
+    }
+    if (changed) render();
+    if (queue && !pending.size) nextInQueue();
   }
   async function finishImport(s, r) {
     // index the new files (retry if an index pass was already running)
@@ -99,24 +141,32 @@ const StartGG = (() => {
       await App.syncIndex();
       if (!r.paths.every((p) => state.index.has(p))) await new Promise((res) => setTimeout(res, 1500));
     }
-    // which port were you? Lucky Stats lists each entrant's replay ports
-    let meIdx = null;
+    // which port were you? Lucky Stats says who was on which port in each game
     const pl = r.meta && r.meta.players || [];
     const mine = pl.find((p) => String(p.entrantId) === s.meEntrant) ||
-      pl.find((p) => norm(p.name) === norm((state.userdata.startgg || {}).gamerTag));
-    if (mine && mine.replayPorts && mine.replayPorts.length) meIdx = mine.replayPorts[0] - 1;
-    const paths = r.paths.filter((p) => state.index.has(p)).sort((a, b) => state.index.get(a).start - state.index.get(b).start);
-    for (const p of paths) {
-      let idx = meIdx;
-      const e = state.index.get(p);
+      pl.find((p) => norm(p.name) === norm((state.userdata.startgg || {}).gamerTag) || norm(p.entrantName) === norm((state.userdata.startgg || {}).gamerTag));
+    const myEnt = mine ? String(mine.entrantId) : s.meEntrant;
+    for (const g of r.games || []) {
+      const e = state.index.get(g.path); if (!e) continue;
+      let port = Object.keys(g.ports || {}).find((k) => g.ports[k] === myEnt);
+      if (!port && mine && mine.replayPorts && mine.replayPorts.length === 1) port = mine.replayPorts[0];
+      let idx = port ? +port - 1 : null;
       if (idx != null && e.players && !e.players.some((x) => x.idx === idx)) idx = null;
-      App.setUd(p, { event: s.tournament || s.event, round: s.round, oppTag: s.opp, sgg: s.id, meIdx: idx });
+      App.setUd(g.path, { event: s.tournament || s.event, round: s.round, oppTag: s.opp, sgg: s.id, meIdx: idx, setGame: g.n || undefined });
     }
-    const sg = state.userdata.startgg; sg.replays = sg.replays || {}; sg.replays[s.id] = paths;
+    // add to what this set already had (a second download can fill in missing games)
+    const sg = state.userdata.startgg; sg.replays = sg.replays || {};
+    const all = [...new Set([...(sg.replays[s.id] || []), ...r.paths])].filter((p) => state.index.has(p));
+    const gameNo = (p) => App.ud(p).setGame || 99;
+    sg.replays[s.id] = all.sort((a, b) => gameNo(a) - gameNo(b) || state.index.get(a).start - state.index.get(b).start);
+    if (r.expected) { sg.lsExpected = sg.lsExpected || {}; sg.lsExpected[s.id] = r.expected; }
     if (matches) delete matches[s.id];
     App.saveUserdata(); App.rebuildRows(); App.refreshFilterOptions();
-    App.toast(`Added ${paths.length} game${paths.length === 1 ? '' : 's'} vs ${esc(s.opp)} (${esc(s.round)})`);
-    render();
+    const reused = (r.games || []).filter((g) => !g.new).length;
+    const n = all.length, exp = r.expected;
+    App.toast(`Added ${n} game${n === 1 ? '' : 's'} vs ${esc(s.opp)} (${esc(s.round)})` +
+      (exp && n < exp ? ` · Lucky Stats has ${exp}: download the rest and click Get replays again` : '') +
+      (reused ? ` · ${reused} already in your library` : ''), exp && n < exp);
   }
 
   function norm(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, ''); }
@@ -198,13 +248,22 @@ const StartGG = (() => {
       if (sg.sets.some((s) => s.vod === undefined)) {
         h += `<div class="card" style="margin-bottom:14px">Click <b>Sync my sets</b> again to find sets whose replays are on Lucky Stats (sets reported from a console USB drive).</div>`;
       } else if (nLs) {
-        h += `<div class="card" style="margin-bottom:14px;line-height:1.6"><b>${nLs}</b> of your sets have replays on Lucky Stats${nLsGot ? ` (${nLsGot} downloaded)` : ''}.
-          <span class="muted">Click <b>⤓ Get replays</b> on a set: SlipVault opens it on Lucky Stats in your browser, you click <b>Download</b> there (sign in first if you aren't), and SlipVault imports the games from your Downloads folder and pairs them with the set.</span></div>`;
+        const nMiss = nLs - nLsGot;
+        h += `<div class="card" style="margin-bottom:14px;line-height:1.6"><div class="row"><span><b>${nLs}</b> of your sets have replays on Lucky Stats${nLsGot ? ` (${nLsGot} downloaded)` : ''}.</span>
+          <span style="flex:1"></span>${nMiss > 1 && !queue ? `<button class="primary sm" id="sgGetAll" title="Opens each set on Lucky Stats in turn: click Download on each page">⤓ Get all ${nMiss}</button>` : ''}</div>
+          <span class="muted">Click <b>⤓ Get replays</b> on a set (or <b>Get all</b>): SlipVault opens it on Lucky Stats in your browser, you click <b>Download</b> there (sign in first if you aren't), and SlipVault imports the games from your Downloads folder.
+          It checks each replay's stage, ports and characters against the set, so a download can't end up on the wrong set, and files you downloaded earlier are picked up without opening anything.</span></div>`;
       }
-      if (pending) {
-        h += `<div class="card ls-wait" style="margin-bottom:14px"><div class="row"><span class="spin"></span><span><b>${pending.downloading ? 'Downloading…' : 'Waiting for your download'}</b> · ${esc(pending.set.round)} vs ${esc(pending.set.opp)}<br>
-          <span class="muted">Lucky Stats is open in your browser. Click <b>Download</b> there; SlipVault picks the file up from your Downloads folder.</span></span>
-          <span style="flex:1"></span><button class="btn sm" id="sgReopen">Open page again</button><button class="ghost sm" id="sgCancel">Cancel</button></div></div>`;
+      if (queue) {
+        h += `<div class="card ls-wait" style="margin-bottom:14px"><div class="row"><span><b>Getting replays set by set</b> · ${queue.done} of ${queue.total} done${queue.got ? ` (${queue.got} imported)` : ''}<br>
+          <span class="muted">Each set's Lucky Stats page opens once the one before it is imported. Click <b>Download</b> on each.</span></span>
+          <span style="flex:1"></span>${queue.current ? '<button class="btn sm" id="sgSkip">Skip this set</button>' : ''}<button class="ghost sm" id="sgStop">Stop</button></div></div>`;
+      }
+      for (const [id, w] of pending) {
+        const prog = w.expected ? ` · ${w.found} of ${w.expected} games` : w.found ? ` · ${w.found} game${w.found === 1 ? '' : 's'}` : '';
+        h += `<div class="card ls-wait" style="margin-bottom:14px"><div class="row"><span class="spin"></span><span><b>${w.downloading ? 'Downloading…' : 'Waiting for your download'}</b> · ${esc(w.set.round)} vs ${esc(w.set.opp)}${prog}<br>
+          <span class="muted">${w.opened === false ? 'Found in your Downloads folder, importing…' : 'Lucky Stats is open in your browser. Click <b>Download</b> there; SlipVault picks the file up from your Downloads folder.'}</span></span>
+          <span style="flex:1"></span><button class="btn sm" data-reopen="${esc(id)}">Open page again</button><button class="ghost sm" data-cancel="${esc(id)}">Cancel</button></div></div>`;
       }
       const byT = new Map();
       for (const s of sg.sets) { const k = s.tournament + '||' + s.event; if (!byT.has(k)) byT.set(k, []); byT.get(k).push(s); }
@@ -222,10 +281,13 @@ const StartGG = (() => {
           const games = imp.length ? imp : cur && localById.get(cur) ? localById.get(cur).games.map((g) => g.e.path) : [];
           const lsLink = s.ls ? `<a href="https://luckystats.gg/set/${esc(s.ls)}" target="_blank" class="faint" style="font-size:12px" title="Open on Lucky Stats">Lucky Stats ↗</a>` : '';
           let watch;
-          if (games.length) {
-            watch = `<span class="sg-watch">${games.map((p, k) => `<button class="btn sm" data-watch="${esc(p)}" title="Watch game ${k + 1}">▶ ${k + 1}</button>`).join('')}<button class="btn sm" data-dolphin="${esc(s.id)}" title="Play the whole set in Slippi Dolphin">🎮</button></span>`;
-          } else if (pending && pending.set.id === s.id) {
-            watch = `<span class="muted"><span class="spin"></span> ${pending.downloading ? 'Downloading…' : 'Waiting…'}</span>`;
+          const w = pending.get(String(s.id));
+          const short = imp.length && s.ls && ((sg.lsExpected || {})[s.id] || 0) > imp.length;
+          if (w) {
+            watch = `<span class="muted"><span class="spin"></span> ${w.downloading ? 'Downloading…' : 'Waiting…'}</span>`;
+          } else if (games.length) {
+            const no = (p, k) => (imp.length && App.ud(p).setGame) || k + 1;
+            watch = `<span class="sg-watch">${games.map((p, k) => `<button class="btn sm" data-watch="${esc(p)}" title="Watch game ${no(p, k)}">▶ ${no(p, k)}</button>`).join('')}<button class="btn sm" data-dolphin="${esc(s.id)}" title="Play the whole set in Slippi Dolphin">🎮</button>${short ? `<button class="btn sm" data-get="${esc(s.id)}" title="Lucky Stats has ${(sg.lsExpected || {})[s.id]} games: get the missing ones">⤓</button>` : ''}</span>`;
           } else if (s.ls) {
             watch = `<button class="btn sm" data-get="${esc(s.id)}" title="Open this set on Lucky Stats, then import what you download">⤓ Get replays</button> ${lsLink}`;
           } else watch = '<span class="faint">–</span>';
@@ -253,8 +315,15 @@ const StartGG = (() => {
       const paths = imp.length ? imp : loc ? loc.games.map((g) => g.e.path) : [];
       try { await App.api('/api/play', { body: { paths } }); App.toast('Opening in Slippi Dolphin…'); } catch (e) { App.toast(esc(e.message), true); }
     });
-    const ro = $('#sgReopen'); if (ro) ro.onclick = () => getReplays(pending.set);
-    const cc = $('#sgCancel'); if (cc) cc.onclick = () => { stopWaiting(true); render(); };
+    $$('[data-reopen]', root).forEach((b) => b.onclick = () => { const w = pending.get(b.dataset.reopen); if (w) getReplays(w.set); });
+    $$('[data-cancel]', root).forEach((b) => b.onclick = () => {
+      const cur = queue && queue.current && String(queue.current.id) === b.dataset.cancel;
+      stopWaiting(b.dataset.cancel, true); if (cur) queue.done++;
+      render(); if (queue) nextInQueue();
+    });
+    const ga = $('#sgGetAll'); if (ga) ga.onclick = getAll;
+    const sk = $('#sgSkip'); if (sk) sk.onclick = () => { if (queue.current) stopWaiting(queue.current.id, true); queue.done++; render(); nextInQueue(); };
+    const sp = $('#sgStop'); if (sp) sp.onclick = () => { for (const id of [...pending.keys()]) stopWaiting(id, true); queue = null; render(); };
     $('#sgForget').onclick = async (e) => { e.preventDefault(); await App.api('/api/config', { body: { startggToken: '' } }); await App.refreshState(); render(); };
   }
 

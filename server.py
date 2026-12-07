@@ -17,10 +17,11 @@ import urllib.parse
 import urllib.request
 import uuid
 import zipfile
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP_NAME = "SlipVault"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 FROZEN = getattr(sys, "frozen", False)  # running as a PyInstaller-built SlipVault.exe
 HERE = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(HERE, "web")
@@ -280,106 +281,315 @@ def tournament_dir():
     return os.path.join(dirs[0], "Tournament sets")
 
 
-LS_PENDING = {}  # start.gg set id -> {"ls", "since", "folder", "seen": {path: size}, "result"}
+LS_LOCK = threading.RLock()
+LS_PENDING = {}    # start.gg set id -> a set waiting for its replays (see ls_start)
+LS_META = {}       # Lucky Stats set id -> {"t": when fetched, "meta": metadata or None}
+LS_SUMMARY = {}    # (path, size, mtime) -> the replays in that download (None if it can't be read)
+LS_SEEN = {}       # download path -> size at the last look, to tell when a file has finished writing
+LS_USED = set()    # downloads already imported this session
+LS_UNMATCHED = {}  # download path -> why it wasn't imported
+LS_ACTIVITY = [0.0]  # when a download last appeared or grew
+LS_QUIET = 5       # seconds without new files before a set that's missing games is imported anyway
 _PARTIAL = (".crdownload", ".part", ".tmp", ".download", ".partial")
+
+# Lucky Stats uses start.gg's Melee character ids; replays use the game's own (external) ids
+SGG_CHAR = {1: 5, 2: 0, 3: 1, 4: 22, 5: 20, 6: 2, 7: 25, 8: 14, 9: 15, 10: 4, 11: 6, 12: 7, 13: 8, 14: 9, 15: 10,
+            16: 3, 17: 11, 18: 12, 19: 24, 20: 13, 21: 23, 22: 16, 23: 19, 24: 17, 25: 21, 26: 18}
+LS_STAGE = {"fountainofdreams": 2, "pokemonstadium": 3, "yoshisstory": 8, "dreamland": 28, "dreamlandn64": 28,
+            "battlefield": 31, "finaldestination": 32}
+
+
+def _norm(s):
+    import unicodedata
+    s = unicodedata.normalize("NFKD", str(s or "")).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def slp_info(data):
+    """Stage and the character on each port, read from a replay's Game Start event."""
+    try:
+        i = data.find(b"raw[$U#l")
+        if i < 0:
+            return None
+        p = i + 12
+        if data[p] != 0x35:
+            return None
+        n = data[p + 1]
+        sizes = {data[k]: int.from_bytes(data[k + 1:k + 3], "big") for k in range(p + 2, p + 1 + n, 3)}
+        q = p + 1 + n
+        if data[q] != 0x36 or 0x36 not in sizes:
+            return None
+        gs = data[q + 1:q + 1 + sizes[0x36]]
+        ports = {}
+        for k in range(4):
+            if gs[0x65 + 0x24 * k] in (0, 1):  # human or CPU
+                ports[k + 1] = gs[0x64 + 0x24 * k]
+        return {"stage": int.from_bytes(gs[0x12:0x14], "big"), "ports": ports}
+    except (IndexError, ValueError):
+        return None
 
 
 def ls_metadata(ls_id):
+    test = os.environ.get("SLIPVAULT_TEST_META")  # dev testing: read <folder>\<id>.json instead
+    if test:
+        with open(os.path.join(test, f"{int(ls_id)}.json"), encoding="utf-8") as f:
+            return json.load(f)
     req = urllib.request.Request(f"https://luckystats.gg/api/replays/set/{int(ls_id)}/metadata", headers={"User-Agent": "SlipVault/" + APP_VERSION})
-    with urllib.request.urlopen(req, timeout=20) as r:
+    with urllib.request.urlopen(req, timeout=10) as r:
         return json.loads(r.read())
 
 
-def ls_start(sgg, ls_id, folder):
+def _ls_meta(ls_id):
+    """Cached set metadata. A failed fetch (Lucky Stats rate-limits) is retried at most every 15 s."""
+    m = LS_META.get(ls_id)
+    if m and (m["meta"] or time.time() - m["t"] < 15):
+        return m["meta"]
+    try:
+        meta = ls_metadata(ls_id)
+    except Exception:
+        meta = None
+    LS_META[ls_id] = {"t": time.time(), "meta": meta}
+    return meta
+
+
+def _ls_games(meta):
+    """The set's games as Lucky Stats lists them: number, stage and, for each port, (entrant id, character)."""
+    players = (meta or {}).get("players") or []
+    out = []
+    for g in (meta or {}).get("games") or []:
+        if g.get("isPlayable") is False:
+            continue
+        rp = g.get("replayPorts") or {}
+        keys = ["p1", "p2"]
+        first = set(players[0].get("replayPorts") or []) if players else set()
+        if first and first == set(rp.get("p2") or []) and first != set(rp.get("p1") or []):
+            keys.reverse()
+        chars = {str(c.get("entrantId")): c.get("characterId") for c in g.get("characters") or []}
+        ports = {}
+        for key, pl in zip(keys, players[:2]):
+            ent = str(pl.get("entrantId"))
+            pp = rp.get(key) or pl.get("replayPorts") or []
+            for port in pp:
+                ports[int(port)] = (ent, SGG_CHAR.get(chars.get(ent)) if len(pp) == 1 else None)
+        out.append({"n": g.get("gameNumber"), "stage": LS_STAGE.get(_norm(g.get("stageName"))), "ports": ports})
+    return out
+
+
+def _fits(info, g, strict=False):
+    """Could this replay be that game of the set? strict: the stage and every character must be known and match."""
+    if not info or not g["ports"] or set(info["ports"]) != set(g["ports"]):
+        return False
+    if g["stage"] is None:
+        if strict:
+            return False
+    elif info["stage"] != g["stage"]:
+        return False
+    for port, (_ent, ch) in g["ports"].items():
+        if ch is None:
+            if strict:
+                return False
+        elif not (ch == info["ports"][port] or {ch, info["ports"][port]} == {18, 19}):  # Zelda/Sheik count as one
+            return False
+    return True
+
+
+def _ls_read(path):
+    """The replays in a download, as [(zip member or None, bytes)]."""
+    if path.lower().endswith(".zip"):
+        with zipfile.ZipFile(path) as z:
+            return [(i.filename, z.read(i)) for i in sorted(z.infolist(), key=lambda i: i.filename)
+                    if not i.is_dir() and i.filename.lower().endswith(".slp")]
+    with open(path, "rb") as f:
+        return [(None, f.read())]
+
+
+def _ls_summary(path, st):
+    key = (path, st.st_size, st.st_mtime)
+    if key not in LS_SUMMARY:
+        try:
+            if st.st_size > 500 * 1024 * 1024:
+                raise OSError("too big")
+            LS_SUMMARY[key] = [{"src": path, "member": m, "info": slp_info(d), "sha": hashlib.sha1(d).hexdigest()} for m, d in _ls_read(path)]
+        except (OSError, zipfile.BadZipFile, RuntimeError, ValueError):
+            LS_SUMMARY[key] = None
+    return LS_SUMMARY[key]
+
+
+def ls_start(sgg, ls_id, folder, after=None):
+    """Wait for a set's replays. Downloads already in the Downloads folder count too; if they hold the whole set,
+    nothing is opened. Otherwise the set's Lucky Stats page opens in the browser for the user to click Download."""
     folder = os.path.join(*[safe_name(x) for x in str(folder or sgg).replace("\\", "/").split("/") if x.strip()][:3] or [str(sgg)])
     tournament_dir()  # fail early if there's nowhere to put the files
-    LS_PENDING.clear()  # one set at a time, so a download can't land on the wrong set
-    LS_PENDING[str(sgg)] = {"ls": str(int(ls_id)), "since": time.time() - 2, "folder": folder, "seen": {}, "result": None}
-    url = f"https://luckystats.gg/set/{int(ls_id)}"
-    if LS_TEST_DIR:
-        return
-    if os.name == "nt":
-        os.startfile(url)
-    else:
-        import webbrowser
-        webbrowser.open(url)
-
-
-def _import_files(files, dest):
-    """Copy .slp files (and .slp files inside .zip archives) into dest. The downloads are left in place."""
-    os.makedirs(dest, exist_ok=True)
-    out = []
-    for f in sorted(files):
-        if f.lower().endswith(".zip"):
-            with zipfile.ZipFile(f) as z:
-                for info in sorted(z.infolist(), key=lambda i: i.filename):
-                    name = os.path.basename(info.filename)
-                    if info.is_dir() or not name.lower().endswith(".slp"):
-                        continue
-                    target = unique_path(os.path.join(dest, safe_name(os.path.splitext(name)[0]) + ".slp"))
-                    with z.open(info) as src, open(target, "wb") as dst:
-                        shutil.copyfileobj(src, dst)
-                    out.append(target)
+    ls = str(int(ls_id))
+    now = time.time()
+    with LS_LOCK:
+        meta = _ls_meta(ls)
+        p = {"ls": ls, "folder": folder, "since": now - 2, "after": float(after) - 3600 if after else now - 30 * 86400,
+             "meta": meta, "games": _ls_games(meta), "files": [], "got": [], "fresh": False, "changed": 0, "result": None}
+        LS_PENDING[str(sgg)] = p  # replaces an earlier wait for the same set
+        _ls_pass()
+        found, complete = len(p["got"]), _ls_complete(p)
+    if not complete and not LS_TEST_DIR:
+        url = f"https://luckystats.gg/set/{ls}"
+        if os.name == "nt":
+            os.startfile(url)
         else:
-            target = unique_path(os.path.join(dest, safe_name(os.path.splitext(os.path.basename(f))[0]) + ".slp"))
-            shutil.copy2(f, target)
-            out.append(target)
-    return out
+            import webbrowser
+            webbrowser.open(url)
+    return {"found": found, "opened": not complete, "expected": len(p["games"]) or None}
+
+
+def _ls_complete(p):
+    return bool(p["games"]) and {g["n"] for g in p["got"]} >= {g["n"] for g in p["games"]}
+
+
+def _ls_pick(st, games, waiting):
+    """Which waiting set a download belongs to: every replay in it has to fit one of the set's games.
+    Downloads from before the wait started only count when they match the set exactly."""
+    best, best_score = None, 0
+    for p in waiting:
+        if st.st_mtime < p["after"]:
+            continue
+        fresh = st.st_mtime >= p["since"]
+        if p["games"]:
+            if not all(any(_fits(g["info"], m, strict=not fresh) for m in p["games"]) for g in games):
+                continue
+            score = 3 if fresh else 2
+        elif fresh:
+            score = 1  # no metadata to check against: a new download goes to the set being waited for
+        else:
+            continue
+        score += p["since"] / 1e11  # ties go to the set started last
+        if score > best_score:
+            best, best_score = p, score
+    return best
+
+
+def _ls_take(p, path, games, fresh):
+    p["files"].append(path)
+    p["fresh"] = p["fresh"] or fresh
+    p["changed"] = time.time()
+    for g in games:
+        if any(x["sha"] == g["sha"] for x in p["got"]):
+            continue  # the same game downloaded twice
+        taken = {x["n"] for x in p["got"]}
+        m = next((m for m in p["games"] if m["n"] not in taken and _fits(g["info"], m)), None)
+        p["got"].append(dict(g, n=m["n"] if m else None, ports={str(k): v[0] for k, v in m["ports"].items()} if m else {}))
+
+
+def _ls_pass():
+    """Look at the Downloads folder once and hand new replays to the sets waiting for them."""
+    waiting = [p for p in LS_PENDING.values() if not p["result"]]
+    if not waiting:
+        return False
+    now = time.time()
+    for p in waiting:
+        if not p["meta"]:
+            p["meta"] = _ls_meta(p["ls"])
+            p["games"] = _ls_games(p["meta"])
+    dl = downloads_dir()
+    try:
+        names = os.listdir(dl)
+    except OSError:
+        names = []
+    busy = False
+    oldest = min(p["after"] for p in waiting)
+    first_since = min(p["since"] for p in waiting)
+    files = []
+    for n in names:
+        full = os.path.join(dl, n)
+        try:
+            st = os.stat(full)
+        except OSError:
+            continue
+        if st.st_mtime < oldest or not os.path.isfile(full):
+            continue
+        low = n.lower()
+        if low.endswith(_PARTIAL):
+            busy = busy or now - st.st_mtime < 120  # leftovers from a failed download don't count
+            continue
+        if not low.endswith((".slp", ".zip")) or full in LS_USED or any(full in p["files"] for p in waiting):
+            continue
+        if now - st.st_mtime < 10 and LS_SEEN.get(full) != st.st_size:
+            LS_SEEN[full] = st.st_size  # still being written: look again next time
+            LS_ACTIVITY[0] = now
+            busy = True
+            continue
+        files.append((st.st_mtime, full, st))
+    for _t, full, st in sorted(files):
+        games = _ls_summary(full, st)
+        fresh = st.st_mtime >= first_since
+        if not games:
+            if fresh:
+                LS_UNMATCHED[full] = "couldn't be read" if games is None else "has no Slippi replays in it"
+            continue
+        p = _ls_pick(st, games, waiting)
+        if p:
+            LS_UNMATCHED.pop(full, None)
+            _ls_take(p, full, games, st.st_mtime >= p["since"])
+        elif fresh:
+            LS_UNMATCHED[full] = "doesn't match the " + ("set" if len(waiting) == 1 else "sets") + " SlipVault is waiting for"
+    for p in waiting:
+        quiet = p["fresh"] and not busy and now - max(p["changed"], LS_ACTIVITY[0]) >= LS_QUIET
+        if p["got"] and (_ls_complete(p) or quiet):
+            _ls_finish(p)
+    return busy
+
+
+def _ls_finish(p):
+    """Copy the set's games into the Tournament sets folder (or point at copies already in the library)."""
+    try:
+        dest = os.path.join(tournament_dir(), p["folder"])
+        label = os.path.basename(p["folder"])
+        by_size = {}
+        for f in scan_files():
+            by_size.setdefault(f["size"], []).append(f["path"])
+        datas = {}
+        out = []
+        for g in sorted(p["got"], key=lambda x: (x["n"] is None, x["n"] or 0)):
+            if g["src"] not in datas:
+                datas[g["src"]] = dict(_ls_read(g["src"]))
+            data = datas[g["src"]][g["member"]]
+            path = None
+            for cand in by_size.get(len(data), []):
+                try:
+                    with open(cand, "rb") as f:
+                        if hashlib.sha1(f.read()).hexdigest() == g["sha"]:
+                            path = cand
+                            break
+                except OSError:
+                    pass
+            reused = path is not None
+            if not reused:
+                # unique names: tags are keyed by file name, and console replays are often all called Game_<date>.slp
+                stem = f"Game {g['n']} - {label}" if g["n"] else os.path.splitext(os.path.basename(g["member"] or g["src"]))[0]
+                os.makedirs(dest, exist_ok=True)
+                path = unique_path(os.path.join(dest, safe_name(f"{stem} [LS {p['ls']}]") + ".slp"))
+                with open(path, "wb") as f:
+                    f.write(data)
+            out.append({"path": path, "n": g["n"], "ports": g["ports"], "new": not reused})
+        LS_USED.update(p["files"])
+        p["result"] = {"status": "done", "games": out, "paths": [g["path"] for g in out], "complete": _ls_complete(p),
+                       "expected": len(p["games"]) or None, "meta": p["meta"]}
+    except Exception as e:
+        p["result"] = {"status": "error", "error": str(e)}
 
 
 def ls_poll():
-    """Check the Downloads folder for the pending set's files. A file counts once its size stops changing."""
-    dl = downloads_dir()
-    out = {}
-    for sgg, p in list(LS_PENDING.items()):
-        if p["result"]:
-            out[sgg] = p["result"]
-            continue
-        ready, waiting = [], False
-        try:
-            names = os.listdir(dl)
-        except OSError:
-            names = []
-        for n in names:
-            full = os.path.join(dl, n)
-            low = n.lower()
-            try:
-                st = os.stat(full)
-            except OSError:
-                continue
-            if st.st_mtime < p["since"] or not os.path.isfile(full):
-                continue
-            if low.endswith(_PARTIAL):
-                waiting = True
-                continue
-            if not (low.endswith(".slp") or low.endswith(".zip")):
-                continue
-            if p["seen"].get(full) != st.st_size:
-                p["seen"][full] = st.st_size
-                p["changed"] = time.time()
-                waiting = True
-                continue
-            ready.append(full)
-        # games may arrive as separate files: wait until nothing new has appeared for a few seconds
-        if ready and not waiting and time.time() - p.get("changed", 0) < 4:
-            waiting = True
-        if ready and not waiting:
-            try:
-                paths = _import_files(ready, os.path.join(tournament_dir(), p["folder"]))
-                if not paths:
-                    raise RuntimeError("The download had no .slp replays in it.")
-                meta = None
-                try:
-                    meta = ls_metadata(p["ls"])
-                except Exception:
-                    pass
-                p["result"] = {"status": "done", "paths": paths, "meta": meta, "files": [os.path.basename(f) for f in ready]}
-            except Exception as e:
-                p["result"] = {"status": "error", "error": str(e)}
-            out[sgg] = p["result"]
-        else:
-            out[sgg] = {"status": "waiting", "downloading": waiting}
-    return out
+    with LS_LOCK:
+        busy = _ls_pass()
+        sets = {}
+        for sgg, p in LS_PENDING.items():
+            sets[sgg] = p["result"] or {"status": "waiting", "downloading": busy, "found": len(p["got"]),
+                                        "expected": len(p["games"]) or None, "meta": bool(p["meta"])}
+        return {"sets": sets, "unmatched": [{"name": os.path.basename(k), "why": v} for k, v in LS_UNMATCHED.items()]}
+
+
+def ls_cancel(sgg):
+    with LS_LOCK:
+        LS_PENDING.pop(str(sgg), None)
+        if not any(not p["result"] for p in LS_PENDING.values()):
+            LS_UNMATCHED.clear()
 
 
 # ---------------------------------------------------------------- dolphin
@@ -1168,10 +1378,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(e.code, {"error": f"start.gg HTTP {e.code}: {e.read()[:300].decode(errors='replace')}"})
             if path == "/api/ls/start":
                 d = self.jbody()
-                ls_start(d.get("sgg"), d.get("ls"), d.get("folder"))
-                return self.send(200, {"ok": True, "downloads": downloads_dir()})
+                r = ls_start(d.get("sgg"), d.get("ls"), d.get("folder"), d.get("after"))
+                return self.send(200, dict(r, ok=True, downloads=downloads_dir()))
             if path == "/api/ls/cancel":
-                LS_PENDING.pop(str(self.jbody().get("sgg")), None)
+                ls_cancel(self.jbody().get("sgg"))
                 return self.send(200, {"ok": True})
             if path == "/api/update/download":
                 if update_state["status"] != "downloading":
